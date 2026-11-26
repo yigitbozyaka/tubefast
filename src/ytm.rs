@@ -572,6 +572,9 @@ impl Client {
     }
 
     pub fn browse(&self, browse_id: &str, progress: &dyn Fn(&Page)) -> Result<Page, String> {
+        if browse_id == PODCASTS {
+            return self.search("podcasts");
+        }
         let response = self.music("browse", json!({ "browseId": browse_id }), &[])?;
         let mut token = tracks_continuation(&response);
         let mut page = parse_page(&response);
