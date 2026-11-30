@@ -573,7 +573,7 @@ impl Client {
 
     pub fn browse(&self, browse_id: &str, progress: &dyn Fn(&Page)) -> Result<Page, String> {
         if browse_id == PODCASTS {
-            return self.search("podcasts");
+            return self.podcasts();
         }
         let response = self.music("browse", json!({ "browseId": browse_id }), &[])?;
         let mut token = tracks_continuation(&response);
@@ -595,6 +595,31 @@ impl Client {
         page.partial = false;
         inherit_header(&mut page);
         Ok(page)
+    }
+
+    fn podcasts(&self) -> Result<Page, String> {
+        let recommended = (|| {
+            let mut response = self.music("browse", json!({ "browseId": "FEmusic_home" }), &[])?;
+            let mut page = Page::default();
+            let mut seen = HashSet::new();
+            for step in 0..PERSONAL_PAGES {
+                for mut section in parse_page(&response).sections {
+                    section.items.retain(|item| is_podcast(item) && seen.insert(item.key().to_owned()));
+                    if !section.items.is_empty() {
+                        page.sections.push(section);
+                    }
+                }
+                let Some(token) = continuation(&response).filter(|_| step + 1 < PERSONAL_PAGES) else {
+                    break;
+                };
+                response = self.more(&token)?;
+            }
+            Ok::<_, String>(page)
+        })();
+        match recommended {
+            Ok(page) if !page.sections.is_empty() => Ok(page),
+            _ => self.search("podcasts"),
+        }
     }
 
     pub fn full_section(&self, target: &Target) -> Result<Vec<Item>, String> {
@@ -1483,6 +1508,10 @@ fn item(node: &Value) -> Option<Item> {
     (it.is_song() || !it.browse_id.is_empty()).then_some(it)
 }
 
+fn is_podcast(item: &Item) -> bool {
+    item.browse_id.starts_with("MPSP") || item.browse_id.starts_with("MPED")
+}
+
 fn links(node: &Value, run_text: &str, it: &mut Item) {
     match node {
         Value::Array(list) => list.iter().for_each(|child| links(child, run_text, it)),
@@ -1614,6 +1643,26 @@ mod tests {
         assert_eq!(episode.extra, "Nov 7");
         assert_eq!(episode.duration, "1 hr 20 min");
         assert_eq!(episode.thumb, "https://i.ytimg.com/vi/episode/hqdefault.jpg");
+    }
+
+    #[test]
+    fn recognizes_podcast_recommendations_but_not_music() {
+        let podcast = Item {
+            browse_id: "MPSPshow".to_owned(),
+            ..Item::default()
+        };
+        let episode = Item {
+            video_id: "episode".to_owned(),
+            browse_id: "MPEDepisode".to_owned(),
+            ..Item::default()
+        };
+        let music = Item {
+            browse_id: "MPREbalbum".to_owned(),
+            ..Item::default()
+        };
+        assert!(is_podcast(&podcast));
+        assert!(is_podcast(&episode));
+        assert!(!is_podcast(&music));
     }
 
     #[test]
