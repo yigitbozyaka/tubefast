@@ -16,6 +16,7 @@ use crate::update::{self, LATEST_RELEASE, Plan};
 use crate::wake;
 use crate::ytm::{
     Account, Client, Item, LibraryParts, LibrarySource, Lyrics, PODCASTS, Page, QUICK_PICKS, Section, Target, VIDEO_FRAME_HOST,
+    podcast_topic,
 };
 use crate::{APP_NAME, VERSION};
 use eframe::egui::{self, Key, Modifiers, PointerButton};
@@ -38,6 +39,7 @@ const UPDATE_NOTICE_TIME: Duration = Duration::from_secs(20);
 const RELEASE_NOTES: &str = include_str!("../RELEASE_NOTES.md");
 const PROGRESS_TICK: Duration = Duration::from_millis(250);
 const HOME_SEEDS: usize = 3;
+const PODCAST_SEEDS: usize = 8;
 const COVER_LOOKUPS: usize = 2;
 const QUEUED_COVERS: usize = 30;
 const REMEMBERED_COVERS: usize = 1500;
@@ -934,15 +936,26 @@ impl App {
         }
         self.pages.insert(route.clone(), Load::Loading);
         let mut seeds: Vec<Item> = Vec::new();
-        let wanted = if matches!(route, Route::Browse(id) if id == PODCASTS) {
-            HOME_SEEDS
+        let podcasts = matches!(route, Route::Browse(id) if id == PODCASTS);
+        let wanted = if podcasts {
+            PODCAST_SEEDS
         } else if self.yt.signed_in() {
             0
         } else {
             HOME_SEEDS
         };
-        for item in self.saved.recent.iter().chain(&self.saved.liked) {
-            if seeds.len() < wanted && !seeds.iter().any(|seed| seed.subtitle == item.subtitle) {
+        let candidates = self
+            .saved
+            .recent
+            .iter()
+            .chain(&self.saved.liked)
+            .chain(self.library.iter().filter(|item| item.is_artist))
+            .chain(self.saved.pinned.iter().filter(|item| item.is_artist));
+        for item in candidates {
+            let Some(topic) = podcast_topic(item) else {
+                continue;
+            };
+            if seeds.len() < wanted && !seeds.iter().any(|seed| podcast_topic(seed) == Some(topic)) {
                 seeds.push(item.clone());
             }
         }

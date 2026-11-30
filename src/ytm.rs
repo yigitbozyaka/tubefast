@@ -44,7 +44,7 @@ const LYRICS_PAUSE: &str = "♪";
 const AAC_ITAG: u64 = 140;
 const OPUS_ITAG: u64 = 251;
 const RELATED_ITEMS: usize = 18;
-const PODCAST_QUERIES: usize = 3;
+const PODCAST_QUERIES: usize = 8;
 const EXPLORE_ORDER: usize = 100;
 const HOME_ORDER: usize = 200;
 const PERSONAL_PAGES: usize = 3;
@@ -599,49 +599,67 @@ impl Client {
     }
 
     pub fn podcasts(&self, seeds: &[Item]) -> Result<Page, String> {
-        let mut items = Vec::new();
         let mut seen = HashSet::new();
-        let add = |items: &mut Vec<Item>, seen: &mut HashSet<String>, page: Page| {
-            for item in page.sections.into_iter().flat_map(|section| section.items) {
-                if is_podcast(&item) && seen.insert(item.key().to_owned()) {
-                    items.push(item);
-                }
-            }
-        };
-        let _ = (|| {
+        let mut sections = Vec::new();
+        let home = (|| {
             let mut response = self.music("browse", json!({ "browseId": "FEmusic_home" }), &[])?;
+            let mut page = Page::default();
             for step in 0..PERSONAL_PAGES {
-                add(&mut items, &mut seen, parse_page(&response));
+                page.sections.extend(parse_page(&response).sections);
                 let Some(token) = continuation(&response).filter(|_| step + 1 < PERSONAL_PAGES) else {
                     break;
                 };
                 response = self.more(&token)?;
             }
-            Ok::<_, String>(())
+            Ok::<_, String>(page)
         })();
+        let topics: Vec<&str> = seeds
+            .iter()
+            .filter_map(podcast_topic)
+            .filter(|topic| !topic.is_empty())
+            .take(PODCAST_QUERIES)
+            .collect();
 
-        for query in seeds.iter().filter_map(podcast_query).take(PODCAST_QUERIES) {
-            if let Ok(page) = self.search(&query) {
-                add(&mut items, &mut seen, page);
+        for topic in topics {
+            let mut items = Vec::new();
+            if let Ok(page) = &home {
+                items.extend(relevant_podcasts(page, topic));
+            }
+            if let Ok(page) = self.search(&format!("{topic} podcast")) {
+                items.extend(relevant_podcasts(&page, topic));
+            }
+            items.retain(|item| seen.insert(item.key().to_owned()));
+            if !items.is_empty() {
+                items.truncate(6);
+                sections.push(Section {
+                    title: format!("Because you listen to {topic}"),
+                    layout: Layout::Cards,
+                    items,
+                    all: None,
+                    brief: None,
+                });
             }
         }
-        if items.is_empty() {
-            add(&mut items, &mut seen, self.search("podcasts")?);
-        }
-        Ok(Self::podcast_page(items))
-    }
-
-    fn podcast_page(items: Vec<Item>) -> Page {
-        Page {
-            sections: vec![Section {
-                title: "Recommended podcasts".to_owned(),
+        if sections.is_empty() {
+            let page = self.search("podcasts")?;
+            let items = page
+                .sections
+                .into_iter()
+                .flat_map(|section| section.items)
+                .filter(is_podcast)
+                .collect::<Vec<_>>();
+            sections.push(Section {
+                title: "Popular podcasts".to_owned(),
                 layout: Layout::Cards,
                 items,
                 all: None,
                 brief: None,
-            }],
-            ..Page::default()
+            });
         }
+        Ok(Page {
+            sections,
+            ..Page::default()
+        })
     }
 
     pub fn full_section(&self, target: &Target) -> Result<Vec<Item>, String> {
@@ -1534,9 +1552,34 @@ fn is_podcast(item: &Item) -> bool {
     item.browse_id.starts_with("MPSP") || item.browse_id.starts_with("MPED")
 }
 
-fn podcast_query(seed: &Item) -> Option<String> {
-    let topic = seed.credit().trim();
-    (!topic.is_empty()).then(|| format!("{topic} podcast"))
+pub fn podcast_topic(seed: &Item) -> Option<&str> {
+    let topic = if seed.is_artist { &seed.title } else { seed.credit() };
+    let topic = topic.trim();
+    (!topic.is_empty()).then_some(topic)
+}
+
+fn relevant_podcasts(page: &Page, topic: &str) -> Vec<Item> {
+    let topic = normalize_podcast_topic(topic);
+    page.sections
+        .iter()
+        .flat_map(|section| &section.items)
+        .filter(|item| is_podcast(item))
+        .filter(|item| {
+            let text = normalize_podcast_topic(&format!("{} {} {}", item.title, item.subtitle, item.extra));
+            text.contains(&topic)
+        })
+        .cloned()
+        .collect()
+}
+
+fn normalize_podcast_topic(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn links(node: &Value, run_text: &str, it: &mut Item) {
@@ -1698,8 +1741,36 @@ mod tests {
             subtitle: "Artist • Album".to_owned(),
             ..Item::default()
         };
-        assert_eq!(podcast_query(&seed).as_deref(), Some("Artist podcast"));
-        assert_eq!(podcast_query(&Item::default()), None);
+        assert_eq!(podcast_topic(&seed), Some("Artist"));
+        assert_eq!(podcast_topic(&Item::default()), None);
+    }
+
+    #[test]
+    fn filters_podcast_results_to_the_artist_named_by_the_user() {
+        let page = Page {
+            sections: vec![Section {
+                title: String::new(),
+                layout: Layout::Cards,
+                items: vec![
+                    Item {
+                        title: "Taylor Swift: the interview".to_owned(),
+                        browse_id: "MPSPone".to_owned(),
+                        ..Item::default()
+                    },
+                    Item {
+                        title: "Unrelated daily show".to_owned(),
+                        browse_id: "MPSPtwo".to_owned(),
+                        ..Item::default()
+                    },
+                ],
+                all: None,
+                brief: None,
+            }],
+            ..Page::default()
+        };
+        let found = relevant_podcasts(&page, "Taylor Swift");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].browse_id, "MPSPone");
     }
 
     #[test]
