@@ -13,6 +13,7 @@ use crate::library::{
 use crate::overlay_wayland;
 use crate::scale;
 use crate::translate;
+use crate::ytm::{Item, Layout, PODCASTS, Section};
 use crate::{APP_NAME, VERSION};
 use eframe::egui::ecolor::Hsva;
 use eframe::egui::epaint::{RectShape, Shadow};
@@ -2695,54 +2696,6 @@ fn library_card(ui: &Ui, app: &App, item: &Item, cell: Rect, id: Id, out: &mut V
     response.context_menu(|ui| sidebar_item_menu(ui, app, item, None, out));
 }
 
-fn sidebar(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
-    let area = ui.max_rect();
-    ui.painter().vline(area.right() - 0.5, area.y_range(), Stroke::new(1.0, veil(0.06)));
-    let (brand, _) = ui.allocate_exact_size(vec2(area.width(), 76.0), Sense::hover());
-    let center = pos2(brand.left() + 37.0, brand.center().y + 3.0);
-    mark(ui, center, 12.0);
-    ui.painter()
-        .text(pos2(center.x + 22.0, center.y), Align2::LEFT_CENTER, APP_NAME, display(29.0), TEXT);
-
-    let count = |items: &[Item]| if items.is_empty() { String::new() } else { items.len().to_string() };
-    let links = [
-        (icon::HOUSE, "Home", Route::Home, String::new()),
-        (
-            icon::MICROPHONE_STAGE,
-            "Podcasts",
-            Route::Browse(PODCASTS.to_owned()),
-            String::new(),
-        ),
-        (icon::HEART, "Liked songs", Route::Liked, count(&app.saved.liked)),
-        (
-            icon::CLOCK_COUNTER_CLOCKWISE,
-            "Recently played",
-            Route::Recent,
-            count(&app.saved.recent),
-        ),
-    ];
-    for (symbol, text, route, trailing) in links {
-        if nav_item(ui, symbol, text, *app.route() == route, &trailing).clicked() {
-            out.push(Action::Go(route));
-        }
-    }
-    ui.add_space(18.0);
-    eyebrow(ui, "Library", 26.0);
-    let foot = Rect::from_min_max(pos2(area.left(), area.bottom() - ACCOUNT_HEIGHT), area.max);
-    account(app, ui, foot, out);
-    let lift = if app.update.is_some() { UPDATE_HEIGHT } else { 0.0 };
-    let offer = Rect::from_min_max(pos2(area.left(), foot.top() - lift), foot.right_top());
-    update_offer(app, ui, offer, out);
-    let pinned = &app.saved.pinned;
-    let own = app
-        .library
-        .iter()
-        .filter(|item| !pinned.iter().any(|saved| saved.browse_id == item.browse_id));
-    let entries: Vec<&Item> = pinned.iter().chain(own).collect();
-    if entries.is_empty() {
-        Frame::new().inner_margin(Margin::symmetric(26, 4)).show(ui, |ui| {
-            paragraph(ui, "Save an album, playlist or artist and it stays here.", sans(13.0), FAINT, 3);
-        });
 fn library_row(ui: &mut Ui, app: &App, item: &Item, id: Id, out: &mut Vec<Action>) {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
     if !ui.is_rect_visible(rect) {
@@ -4278,7 +4231,11 @@ fn sidebar_collapsed(app: &App, ui: &mut Ui, area: Rect, catalog: &Catalog, out:
     }
     ui.add_space(RAIL_GROUP_GAP);
 
-    let mut links = vec![(icon::HOUSE, "Home", Route::Home), (icon::BOOKS, "Library", Route::Library)];
+    let mut links = vec![
+        (icon::HOUSE, "Home", Route::Home),
+        (icon::MICROPHONE_STAGE, "Podcasts", Route::Browse(PODCASTS.to_owned())),
+        (icon::BOOKS, "Library", Route::Library),
+    ];
     if app.saved.sidebar.show_liked {
         links.push((icon::HEART, "Liked songs", Route::Liked));
     }
@@ -4499,6 +4456,12 @@ fn sidebar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
     let count = |n: usize| if n == 0 { String::new() } else { n.to_string() };
     let mut links = vec![
         (icon::HOUSE, "Home", Route::Home, String::new()),
+        (
+            icon::MICROPHONE_STAGE,
+            "Podcasts",
+            Route::Browse(PODCASTS.to_owned()),
+            String::new(),
+        ),
         (icon::BOOKS, "Library", Route::Library, count(catalog.len())),
     ];
     if app.saved.sidebar.show_liked {

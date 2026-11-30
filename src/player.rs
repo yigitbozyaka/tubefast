@@ -1009,16 +1009,17 @@ pub fn selftest(query: &str) -> Result<String, String> {
     ))
 }
 
-fn stale_preload_does_not_resolve_or_cache_a_stream() {
-    let yt = ytm::Client::new(String::new());
-    let urls = Urls::default();
-    assert!(resolve_if(&yt, &urls, "stale", &|| false).unwrap().is_none());
-    assert!(urls.lock().unwrap().is_empty());
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_preload_does_not_resolve_or_cache_a_stream() {
+        let yt = ytm::Client::new(String::new());
+        let urls = Urls::default();
+        assert!(resolve_if(&yt, &urls, "stale", &|| false).unwrap().is_none());
+        assert!(urls.lock().unwrap().is_empty());
+    }
 
     #[test]
     #[ignore = "requires live YouTube Music browsing and streaming"]
@@ -1058,6 +1059,7 @@ mod tests {
             .expect("seek should not end the episode")
             .start_ms;
         assert!(landed.abs_diff(60_000) <= 1000, "episode seek should land within one second");
+    }
 
     #[test]
     fn retries_back_off_and_stop() {
