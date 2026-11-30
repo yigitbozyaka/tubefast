@@ -44,6 +44,7 @@ const LYRICS_PAUSE: &str = "♪";
 const AAC_ITAG: u64 = 140;
 const OPUS_ITAG: u64 = 251;
 const RELATED_ITEMS: usize = 18;
+const PODCAST_QUERIES: usize = 3;
 const EXPLORE_ORDER: usize = 100;
 const HOME_ORDER: usize = 200;
 const PERSONAL_PAGES: usize = 3;
@@ -573,7 +574,7 @@ impl Client {
 
     pub fn browse(&self, browse_id: &str, progress: &dyn Fn(&Page)) -> Result<Page, String> {
         if browse_id == PODCASTS {
-            return self.podcasts();
+            return self.podcasts(&[]);
         }
         let response = self.music("browse", json!({ "browseId": browse_id }), &[])?;
         let mut token = tracks_continuation(&response);
@@ -597,28 +598,49 @@ impl Client {
         Ok(page)
     }
 
-    fn podcasts(&self) -> Result<Page, String> {
-        let recommended = (|| {
-            let mut response = self.music("browse", json!({ "browseId": "FEmusic_home" }), &[])?;
-            let mut page = Page::default();
-            let mut seen = HashSet::new();
-            for step in 0..PERSONAL_PAGES {
-                for mut section in parse_page(&response).sections {
-                    section.items.retain(|item| is_podcast(item) && seen.insert(item.key().to_owned()));
-                    if !section.items.is_empty() {
-                        page.sections.push(section);
-                    }
+    pub fn podcasts(&self, seeds: &[Item]) -> Result<Page, String> {
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        let add = |items: &mut Vec<Item>, seen: &mut HashSet<String>, page: Page| {
+            for item in page.sections.into_iter().flat_map(|section| section.items) {
+                if is_podcast(&item) && seen.insert(item.key().to_owned()) {
+                    items.push(item);
                 }
+            }
+        };
+        let _ = (|| {
+            let mut response = self.music("browse", json!({ "browseId": "FEmusic_home" }), &[])?;
+            for step in 0..PERSONAL_PAGES {
+                add(&mut items, &mut seen, parse_page(&response));
                 let Some(token) = continuation(&response).filter(|_| step + 1 < PERSONAL_PAGES) else {
                     break;
                 };
                 response = self.more(&token)?;
             }
-            Ok::<_, String>(page)
+            Ok::<_, String>(())
         })();
-        match recommended {
-            Ok(page) if !page.sections.is_empty() => Ok(page),
-            _ => self.search("podcasts"),
+
+        for query in seeds.iter().filter_map(podcast_query).take(PODCAST_QUERIES) {
+            if let Ok(page) = self.search(&query) {
+                add(&mut items, &mut seen, page);
+            }
+        }
+        if items.is_empty() {
+            add(&mut items, &mut seen, self.search("podcasts")?);
+        }
+        Ok(Self::podcast_page(items))
+    }
+
+    fn podcast_page(items: Vec<Item>) -> Page {
+        Page {
+            sections: vec![Section {
+                title: "Recommended podcasts".to_owned(),
+                layout: Layout::Cards,
+                items,
+                all: None,
+                brief: None,
+            }],
+            ..Page::default()
         }
     }
 
@@ -1512,6 +1534,11 @@ fn is_podcast(item: &Item) -> bool {
     item.browse_id.starts_with("MPSP") || item.browse_id.starts_with("MPED")
 }
 
+fn podcast_query(seed: &Item) -> Option<String> {
+    let topic = seed.credit().trim();
+    (!topic.is_empty()).then(|| format!("{topic} podcast"))
+}
+
 fn links(node: &Value, run_text: &str, it: &mut Item) {
     match node {
         Value::Array(list) => list.iter().for_each(|child| links(child, run_text, it)),
@@ -1663,6 +1690,16 @@ mod tests {
         assert!(is_podcast(&podcast));
         assert!(is_podcast(&episode));
         assert!(!is_podcast(&music));
+    }
+
+    #[test]
+    fn podcast_recommendations_follow_recent_artists() {
+        let seed = Item {
+            subtitle: "Artist • Album".to_owned(),
+            ..Item::default()
+        };
+        assert_eq!(podcast_query(&seed).as_deref(), Some("Artist podcast"));
+        assert_eq!(podcast_query(&Item::default()), None);
     }
 
     #[test]

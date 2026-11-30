@@ -14,7 +14,9 @@ use crate::tray::{self, Closing, Tray};
 use crate::ui;
 use crate::update::{self, LATEST_RELEASE, Plan};
 use crate::wake;
-use crate::ytm::{Account, Client, Item, LibraryParts, LibrarySource, Lyrics, Page, QUICK_PICKS, Section, Target, VIDEO_FRAME_HOST};
+use crate::ytm::{
+    Account, Client, Item, LibraryParts, LibrarySource, Lyrics, PODCASTS, Page, QUICK_PICKS, Section, Target, VIDEO_FRAME_HOST,
+};
 use crate::{APP_NAME, VERSION};
 use eframe::egui::{self, Key, Modifiers, PointerButton};
 use serde::{Deserialize, Serialize};
@@ -932,7 +934,13 @@ impl App {
         }
         self.pages.insert(route.clone(), Load::Loading);
         let mut seeds: Vec<Item> = Vec::new();
-        let wanted = if self.yt.signed_in() { 0 } else { HOME_SEEDS };
+        let wanted = if matches!(route, Route::Browse(id) if id == PODCASTS) {
+            HOME_SEEDS
+        } else if self.yt.signed_in() {
+            0
+        } else {
+            HOME_SEEDS
+        };
         for item in self.saved.recent.iter().chain(&self.saved.liked) {
             if seeds.len() < wanted && !seeds.iter().any(|seed| seed.subtitle == item.subtitle) {
                 seeds.push(item.clone());
@@ -952,6 +960,7 @@ impl App {
             let result = match &route {
                 Route::Home => yt.home(&seeds, &emit).map(|()| Page::default()),
                 Route::Search(query) => yt.search(query),
+                Route::Browse(id) if id == PODCASTS => yt.podcasts(&seeds),
                 Route::Browse(id) => yt.browse(id, &|page| {
                     let _ = sender.send(Event::Page(route.clone(), Ok(Box::new(page.clone()))));
                     wake::wake();
