@@ -685,6 +685,7 @@ impl Tray {
         .ok()?;
         let art = crate::ui::app_icon();
         let icon = TrayIconBuilder::new()
+            .with_id("tubefast")
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
             .with_tooltip(crate::APP_NAME)
