@@ -28,6 +28,7 @@ const THUMB_WIDTH: u64 = 700;
 const COVER_SIZE: &str = "=w544-h544-l90-rj";
 pub const VIDEO_FRAME_HOST: &str = "i.ytimg.com";
 pub const QUICK_PICKS: &str = "Quick picks";
+pub const PODCASTS: &str = "FEmusic_podcasts";
 const LISTED_FRAME_SIDE: u32 = 256;
 const SHARP_FRAME: &str = "maxresdefault.jpg";
 const LYRICS_TAB: &str = "MPLY";
@@ -43,6 +44,7 @@ const LYRICS_PAUSE: &str = "♪";
 const AAC_ITAG: u64 = 140;
 const OPUS_ITAG: u64 = 251;
 const RELATED_ITEMS: usize = 18;
+const PODCAST_QUERIES: usize = 8;
 const EXPLORE_ORDER: usize = 100;
 const HOME_ORDER: usize = 200;
 const PERSONAL_PAGES: usize = 3;
@@ -571,6 +573,9 @@ impl Client {
     }
 
     pub fn browse(&self, browse_id: &str, progress: &dyn Fn(&Page)) -> Result<Page, String> {
+        if browse_id == PODCASTS {
+            return self.podcasts(&[]);
+        }
         let response = self.music("browse", json!({ "browseId": browse_id }), &[])?;
         let mut token = tracks_continuation(&response);
         let mut page = parse_page(&response);
@@ -591,6 +596,70 @@ impl Client {
         page.partial = false;
         inherit_header(&mut page);
         Ok(page)
+    }
+
+    pub fn podcasts(&self, seeds: &[Item]) -> Result<Page, String> {
+        let mut seen = HashSet::new();
+        let mut sections = Vec::new();
+        let home = (|| {
+            let mut response = self.music("browse", json!({ "browseId": "FEmusic_home" }), &[])?;
+            let mut page = Page::default();
+            for step in 0..PERSONAL_PAGES {
+                page.sections.extend(parse_page(&response).sections);
+                let Some(token) = continuation(&response).filter(|_| step + 1 < PERSONAL_PAGES) else {
+                    break;
+                };
+                response = self.more(&token)?;
+            }
+            Ok::<_, String>(page)
+        })();
+        let topics: Vec<&str> = seeds
+            .iter()
+            .filter_map(podcast_topic)
+            .filter(|topic| !topic.is_empty())
+            .take(PODCAST_QUERIES)
+            .collect();
+
+        for topic in topics {
+            let mut items = Vec::new();
+            if let Ok(page) = &home {
+                items.extend(relevant_podcasts(page, topic));
+            }
+            if let Ok(page) = self.search(&format!("{topic} podcast")) {
+                items.extend(relevant_podcasts(&page, topic));
+            }
+            items.retain(|item| seen.insert(item.key().to_owned()));
+            if !items.is_empty() {
+                items.truncate(6);
+                sections.push(Section {
+                    title: format!("Because you listen to {topic}"),
+                    layout: Layout::Cards,
+                    items,
+                    all: None,
+                    brief: None,
+                });
+            }
+        }
+        if sections.is_empty() {
+            let page = self.search("podcasts")?;
+            let items = page
+                .sections
+                .into_iter()
+                .flat_map(|section| section.items)
+                .filter(is_podcast)
+                .collect::<Vec<_>>();
+            sections.push(Section {
+                title: "Popular podcasts".to_owned(),
+                layout: Layout::Cards,
+                items,
+                all: None,
+                brief: None,
+            });
+        }
+        Ok(Page {
+            sections,
+            ..Page::default()
+        })
     }
 
     pub fn full_section(&self, target: &Target) -> Result<Vec<Item>, String> {
@@ -986,7 +1055,9 @@ fn continuation(response: &Value) -> Option<String> {
 }
 
 fn tracks_continuation(playlist: &Value) -> Option<String> {
-    find(playlist, "musicPlaylistShelfRenderer").and_then(continuation)
+    find(playlist, "musicPlaylistShelfRenderer")
+        .or_else(|| find(playlist, "musicShelfRenderer").filter(|shelf| find(shelf, "musicMultiRowListItemRenderer").is_some()))
+        .and_then(continuation)
 }
 
 fn inherit_header(page: &mut Page) {
@@ -1170,17 +1241,19 @@ pub fn parse_page(response: &Value) -> Page {
     page
 }
 
-const SHELVES: [&str; 5] = [
+const SHELVES: [&str; 6] = [
     "musicCarouselShelfRenderer",
     "musicShelfRenderer",
     "musicPlaylistShelfRenderer",
     "musicCardShelfRenderer",
     "gridRenderer",
+    "musicShelfContinuation",
 ];
-const ITEMS: [&str; 3] = [
+const ITEMS: [&str; 4] = [
     "musicResponsiveListItemRenderer",
     "musicTwoRowItemRenderer",
     "playlistPanelVideoRenderer",
+    "musicMultiRowListItemRenderer",
 ];
 const HEADERS: [&str; 4] = [
     "musicResponsiveHeaderRenderer",
@@ -1414,6 +1487,7 @@ fn item(node: &Value) -> Option<Item> {
     let column = |index: usize| text(&node["flexColumns"][index]["musicResponsiveListItemFlexColumnRenderer"]["text"]);
     let title = [text(&node["title"]), column(0)].into_iter().find(|s| !s.is_empty())?;
     let bylines = [
+        text(&node["secondTitle"]),
         text(&node["subtitle"]),
         text(&node["shortBylineText"]),
         text(&node["longBylineText"]),
@@ -1434,8 +1508,10 @@ fn item(node: &Value) -> Option<Item> {
         video_id: first_str(
             node,
             &[
+                "/onTap/watchEndpoint/videoId",
                 "/playlistItemData/videoId",
                 "/videoId",
+                "/title/runs/0/navigationEndpoint/watchEndpoint/videoId",
                 "/navigationEndpoint/watchEndpoint/videoId",
                 "/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint/watchEndpoint/videoId",
                 "/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId",
@@ -1453,8 +1529,57 @@ fn item(node: &Value) -> Option<Item> {
     };
     links(node, "", &mut it);
     it.is_artist = !it.is_song() && it.browse_id.starts_with("UC");
-    tidy(&mut it);
+    let episode = it.browse_id.starts_with("MPED")
+        || find(node, "musicVideoType").and_then(Value::as_str) == Some("MUSIC_VIDEO_TYPE_PODCAST_EPISODE");
+    if episode {
+        if let Some(rest) = it.subtitle.strip_prefix("Episode • ") {
+            it.subtitle = rest.to_owned();
+        }
+        if it.duration.is_empty() {
+            let duration = text(&node["playbackProgress"]["musicPlaybackProgressRenderer"]["durationText"]);
+            it.duration = duration.trim().trim_start_matches('•').trim().to_owned();
+        }
+        if !text(&node["secondTitle"]).is_empty() {
+            it.extra = text(&node["subtitle"]);
+        }
+    } else {
+        tidy(&mut it);
+    }
     (it.is_song() || !it.browse_id.is_empty()).then_some(it)
+}
+
+fn is_podcast(item: &Item) -> bool {
+    item.browse_id.starts_with("MPSP") || item.browse_id.starts_with("MPED")
+}
+
+pub fn podcast_topic(seed: &Item) -> Option<&str> {
+    let topic = if seed.is_artist { &seed.title } else { seed.credit() };
+    let topic = topic.trim();
+    (!topic.is_empty()).then_some(topic)
+}
+
+fn relevant_podcasts(page: &Page, topic: &str) -> Vec<Item> {
+    let topic = normalize_podcast_topic(topic);
+    page.sections
+        .iter()
+        .flat_map(|section| &section.items)
+        .filter(|item| is_podcast(item))
+        .filter(|item| {
+            let text = normalize_podcast_topic(&format!("{} {} {}", item.title, item.subtitle, item.extra));
+            text.contains(&topic)
+        })
+        .cloned()
+        .collect()
+}
+
+fn normalize_podcast_topic(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn links(node: &Value, run_text: &str, it: &mut Item) {
@@ -1529,6 +1654,189 @@ fn thumb(node: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn episode(id: &str) -> Value {
+        json!({ "musicMultiRowListItemRenderer": {
+            "title": { "runs": [{
+                "text": "An interview (feat. a guest)",
+                "navigationEndpoint": { "browseEndpoint": { "browseId": format!("MPED{id}") } },
+            }] },
+            "secondTitle": { "runs": [{ "text": "Example podcast" }] },
+            "subtitle": { "runs": [{ "text": "Nov 7" }] },
+            "onTap": { "watchEndpoint": {
+                "videoId": id,
+                "watchEndpointMusicSupportedConfigs": {
+                    "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_PODCAST_EPISODE" },
+                },
+            } },
+            "playbackProgress": { "musicPlaybackProgressRenderer": {
+                "durationText": { "runs": [{ "text": " • " }, { "text": "1 hr 20 min" }] },
+            } },
+            "thumbnail": { "musicThumbnailRenderer": {
+                "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/episode/hqdefault.jpg" }] },
+            } },
+        } })
+    }
+
+    #[test]
+    fn keeps_podcast_shows_and_playable_episodes_in_the_catalog() {
+        let response = json!({ "contents": [
+            { "musicCarouselShelfRenderer": {
+                "header": { "musicCarouselShelfBasicHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Shows" }] },
+                } },
+                "contents": [{ "musicTwoRowItemRenderer": {
+                    "title": { "runs": [{ "text": "Example podcast" }] },
+                    "navigationEndpoint": { "browseEndpoint": { "browseId": "MPSPshow" } },
+                } }],
+            } },
+            { "musicCarouselShelfRenderer": {
+                "header": { "musicCarouselShelfBasicHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Episodes" }] },
+                } },
+                "contents": [episode("episode")],
+            } },
+        ] });
+        let raw = response.to_string();
+        let lean = Lean.deserialize(&mut serde_json::Deserializer::from_str(&raw)).unwrap();
+        let page = parse_page(&lean);
+        assert_eq!(page.sections.len(), 2);
+        assert_eq!(page.sections[0].items[0].browse_id, "MPSPshow");
+        assert!(!page.sections[0].items[0].is_song());
+        let songs = page.songs();
+        assert_eq!(songs.len(), 1);
+        let episode = &songs[0];
+        assert_eq!(episode.video_id, "episode");
+        assert_eq!(episode.browse_id, "MPEDepisode");
+        assert_eq!(episode.title, "An interview (feat. a guest)");
+        assert_eq!(episode.subtitle, "Example podcast");
+        assert_eq!(episode.extra, "Nov 7");
+        assert_eq!(episode.duration, "1 hr 20 min");
+        assert_eq!(episode.thumb, "https://i.ytimg.com/vi/episode/hqdefault.jpg");
+    }
+
+    #[test]
+    fn recognizes_podcast_recommendations_but_not_music() {
+        let podcast = Item {
+            browse_id: "MPSPshow".to_owned(),
+            ..Item::default()
+        };
+        let episode = Item {
+            video_id: "episode".to_owned(),
+            browse_id: "MPEDepisode".to_owned(),
+            ..Item::default()
+        };
+        let music = Item {
+            browse_id: "MPREbalbum".to_owned(),
+            ..Item::default()
+        };
+        assert!(is_podcast(&podcast));
+        assert!(is_podcast(&episode));
+        assert!(!is_podcast(&music));
+    }
+
+    #[test]
+    fn podcast_recommendations_follow_recent_artists() {
+        let seed = Item {
+            subtitle: "Artist • Album".to_owned(),
+            ..Item::default()
+        };
+        assert_eq!(podcast_topic(&seed), Some("Artist"));
+        assert_eq!(podcast_topic(&Item::default()), None);
+    }
+
+    #[test]
+    fn filters_podcast_results_to_the_artist_named_by_the_user() {
+        let page = Page {
+            sections: vec![Section {
+                title: String::new(),
+                layout: Layout::Cards,
+                items: vec![
+                    Item {
+                        title: "Taylor Swift: the interview".to_owned(),
+                        browse_id: "MPSPone".to_owned(),
+                        ..Item::default()
+                    },
+                    Item {
+                        title: "Unrelated daily show".to_owned(),
+                        browse_id: "MPSPtwo".to_owned(),
+                        ..Item::default()
+                    },
+                ],
+                all: None,
+                brief: None,
+            }],
+            ..Page::default()
+        };
+        let found = relevant_podcasts(&page, "Taylor Swift");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].browse_id, "MPSPone");
+    }
+
+    #[test]
+    fn reads_show_episodes_and_their_own_continuation() {
+        let first = json!({ "twoColumnBrowseResultsRenderer": {
+            "tabs": [{ "tabRenderer": { "content": { "sectionListRenderer": {
+                "contents": [{ "musicResponsiveHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Example podcast" }] },
+                } }],
+                "continuations": [{ "nextContinuationData": { "continuation": "suggestions" } }],
+            } } } }],
+            "secondaryContents": { "sectionListRenderer": { "contents": [{ "musicShelfRenderer": {
+                "contents": [episode("first")],
+                "continuations": [{ "nextContinuationData": { "continuation": "episodes" } }],
+            } }] } },
+        } });
+        let page = parse_page(&first);
+        assert_eq!(page.header.unwrap().title, "Example podcast");
+        assert_eq!(page.sections[0].layout, Layout::Tracks);
+        assert_eq!(page.sections[0].items[0].video_id, "first");
+        assert_eq!(tracks_continuation(&first).as_deref(), Some("episodes"));
+
+        let last = json!({ "continuationContents": { "musicShelfContinuation": {
+            "contents": [episode("second"), episode("third")],
+        } } });
+        let songs: Vec<String> = parse_page(&last).songs().into_iter().map(|song| song.video_id).collect();
+        assert_eq!(songs, ["second", "third"]);
+        assert_eq!(continuation(&last), None);
+    }
+
+    #[test]
+    fn recognizes_episode_search_results_without_a_watch_navigation_endpoint() {
+        let run = |text: &str| json!({ "text": text });
+        let result = json!({ "musicResponsiveListItemRenderer": {
+            "flexColumns": [
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{
+                    "text": "An interview (feat. a guest)",
+                    "navigationEndpoint": { "browseEndpoint": { "browseId": "MPEDepisode" } },
+                }] } } },
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                    run("Episode"),
+                    run(" • "),
+                    run("Oct 25, 2024"),
+                    run(" • "),
+                    {
+                        "text": "Example podcast",
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "MPSPshow" } },
+                    },
+                ] } } },
+            ],
+            "overlay": { "musicItemThumbnailOverlayRenderer": { "content": { "musicPlayButtonRenderer": {
+                "playNavigationEndpoint": { "watchEndpoint": {
+                    "videoId": "episode",
+                    "watchEndpointMusicSupportedConfigs": {
+                        "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_PODCAST_EPISODE" },
+                    },
+                } },
+            } } } },
+        } });
+        let songs = parse_page(&result).songs();
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].video_id, "episode");
+        assert_eq!(songs[0].browse_id, "MPEDepisode");
+        assert_eq!(songs[0].title, "An interview (feat. a guest)");
+        assert_eq!(songs[0].subtitle, "Oct 25, 2024 • Example podcast");
+    }
 
     #[test]
     fn original_audio_wins_over_first_listed_and_default_dubs() {

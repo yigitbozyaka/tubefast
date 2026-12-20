@@ -13,7 +13,7 @@ use crate::library::{
 use crate::overlay_wayland;
 use crate::scale;
 use crate::translate;
-use crate::ytm::{Item, Layout, Section};
+use crate::ytm::{Item, Layout, PODCASTS, Section};
 use crate::{APP_NAME, VERSION};
 use eframe::egui::ecolor::Hsva;
 use eframe::egui::epaint::{RectShape, Shadow};
@@ -1976,7 +1976,7 @@ fn topbar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
                 .desired_width(input.width())
                 .font(sans(14.5))
                 .text_color(TEXT)
-                .hint_text(RichText::new("Search songs, albums, artists").color(FAINT));
+                .hint_text(RichText::new("Search songs, podcasts, albums, artists").color(FAINT));
             ui.add(edit)
         })
         .inner;
@@ -4231,7 +4231,11 @@ fn sidebar_collapsed(app: &App, ui: &mut Ui, area: Rect, catalog: &Catalog, out:
     }
     ui.add_space(RAIL_GROUP_GAP);
 
-    let mut links = vec![(icon::HOUSE, "Home", Route::Home), (icon::BOOKS, "Library", Route::Library)];
+    let mut links = vec![
+        (icon::HOUSE, "Home", Route::Home),
+        (icon::MICROPHONE_STAGE, "Podcasts", Route::Browse(PODCASTS.to_owned())),
+        (icon::BOOKS, "Library", Route::Library),
+    ];
     if app.saved.sidebar.show_liked {
         links.push((icon::HEART, "Liked songs", Route::Liked));
     }
@@ -4452,6 +4456,12 @@ fn sidebar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
     let count = |n: usize| if n == 0 { String::new() } else { n.to_string() };
     let mut links = vec![
         (icon::HOUSE, "Home", Route::Home, String::new()),
+        (
+            icon::MICROPHONE_STAGE,
+            "Podcasts",
+            Route::Browse(PODCASTS.to_owned()),
+            String::new(),
+        ),
         (icon::BOOKS, "Library", Route::Library, count(catalog.len())),
     ];
     if app.saved.sidebar.show_liked {
