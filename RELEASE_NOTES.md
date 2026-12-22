@@ -14,3 +14,4 @@
 - Pages and the now playing screen glow with the colour of the cover again, and a thin see-through gap beside the sidebar is gone
 - Lyrics fade at the edges and the Follow lyrics button sits inside the lyrics panel
 - Fancy letters in artist names show up instead of empty boxes
+- Even volume turns loud songs down so every song plays at a similar level, and it can be switched off in Settings

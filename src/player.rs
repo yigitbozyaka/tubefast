@@ -31,6 +31,7 @@ const URL_CACHE_ENTRIES: usize = 64;
 const SELFTEST_FAR_SEEK_MS: u64 = 20 * 60 * 1000;
 const DEVICE_POLL: Duration = Duration::from_secs(2);
 const LOAD_RETRIES: u32 = 3;
+const RAMP_MS: u32 = 20;
 const STALL_AFTER: Duration = Duration::from_millis(700);
 const RECOVERED_AFTER_MS: u64 = 5000;
 const NO_OUTPUT: &str = "No audio output device was found";
@@ -56,6 +57,9 @@ struct Shared {
     paused: AtomicBool,
     ended: AtomicBool,
     failed: AtomicBool,
+    even_volume: AtomicBool,
+    fading_out: AtomicBool,
+    fade_ms: AtomicU32,
     error: Mutex<Option<ytm::StreamError>>,
 }
 
@@ -127,6 +131,7 @@ struct Chunk {
     epoch: u64,
     rate: u32,
     channels: u16,
+    gain: f32,
     end: bool,
 }
 
@@ -340,6 +345,7 @@ struct Track {
     buffer: Option<SampleBuffer<f32>>,
     trim_ms: Option<u64>,
     finished: bool,
+    gain: f32,
     state: Arc<StreamState>,
 }
 
@@ -385,6 +391,7 @@ impl Track {
             len,
             duration_ms,
             opus,
+            gain,
             ..
         } = stream;
         state.duration_ms.store(duration_ms, Relaxed);
@@ -423,6 +430,7 @@ impl Track {
             buffer: None,
             trim_ms: None,
             finished: false,
+            gain,
             state,
         })
     }
@@ -470,6 +478,7 @@ impl Track {
                 epoch,
                 rate: spec.rate,
                 channels: spec.channels.count() as u16,
+                gain: self.gain,
                 end: false,
             }));
         }
@@ -534,6 +543,11 @@ struct PcmSource {
     rate: u32,
     channels: u16,
     starved: Option<Instant>,
+    track_gain: f32,
+    silent: bool,
+    level: f32,
+    target: f32,
+    step: f32,
     shared: Arc<Shared>,
     wake: Wake,
 }
@@ -547,12 +561,44 @@ impl PcmSource {
             rate: 44_100,
             channels: 2,
             starved: None,
+            track_gain: 1.0,
+            silent: true,
+            level: 1.0,
+            target: 1.0,
+            step: 0.0,
             shared,
             wake,
         }
     }
 
+    fn aim(&mut self) {
+        let fading = self.shared.fading_out.load(Relaxed);
+        let gain = if self.shared.even_volume.load(Relaxed) {
+            self.track_gain
+        } else {
+            1.0
+        };
+        self.target = if fading { 0.0 } else { gain };
+        let ramp_ms = if fading {
+            self.shared.fade_ms.load(Relaxed).max(RAMP_MS)
+        } else {
+            RAMP_MS
+        };
+        let ramp_samples = (self.rate as u64 * self.channels as u64 * ramp_ms as u64 / 1000).max(1);
+        self.step = 1.0 / ramp_samples as f32;
+    }
+
     fn refill(&mut self) {
+        let was_silent = self.silent;
+        self.refill_samples();
+        self.silent = self.starved.is_some();
+        self.aim();
+        if was_silent && !self.silent && !self.shared.fading_out.load(Relaxed) {
+            self.level = self.target;
+        }
+    }
+
+    fn refill_samples(&mut self) {
         self.at = 0;
         while let Ok(chunk) = self.chunks.lock().unwrap().try_recv() {
             if chunk.epoch != self.shared.epoch.load(Relaxed) {
@@ -573,6 +619,7 @@ impl PcmSource {
             self.shared.position_ms.store(chunk.start_ms, Relaxed);
             self.rate = chunk.rate;
             self.channels = chunk.channels;
+            self.track_gain = chunk.gain;
             self.samples = chunk.samples;
             return;
         }
@@ -594,7 +641,14 @@ impl Iterator for PcmSource {
         }
         let sample = self.samples[self.at];
         self.at += 1;
-        Some(sample)
+        if self.level != self.target {
+            self.level = if self.level < self.target {
+                (self.level + self.step).min(self.target)
+            } else {
+                (self.level - self.step).max(self.target)
+            };
+        }
+        Some(sample * self.level)
     }
 }
 
@@ -826,6 +880,7 @@ fn decode_loop(
                     epoch,
                     rate: 0,
                     channels: 0,
+                    gain: 1.0,
                     end: true,
                 });
             }
@@ -1039,6 +1094,7 @@ impl Player {
         let wake: Wake = Arc::new(wake);
         let shared = Arc::new(Shared::default());
         shared.paused.store(true, Relaxed);
+        shared.even_volume.store(true, Relaxed);
         let urls = Urls::default();
         let (commands, inbox) = mpsc::channel();
         let (pcm, chunks) = mpsc::sync_channel(QUEUED_CHUNKS);
@@ -1138,6 +1194,19 @@ impl Player {
         }
     }
 
+    pub fn set_even_volume(&self, even: bool) {
+        self.shared.even_volume.store(even, Relaxed);
+    }
+
+    pub fn fade_out(&self, over: Duration) {
+        self.shared.fade_ms.store(over.as_millis() as u32, Relaxed);
+        self.shared.fading_out.store(true, Relaxed);
+    }
+
+    pub fn restore_level(&self) {
+        self.shared.fading_out.store(false, Relaxed);
+    }
+
     pub fn failed(&self) -> bool {
         self.shared.failed.load(Relaxed)
     }
@@ -1152,6 +1221,16 @@ impl Player {
 
     pub fn position_ms(&self) -> u64 {
         self.shared.position_ms.load(Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn pretend_to_play(&self) {
+        self.shared.paused.store(false, Relaxed);
+    }
+
+    #[cfg(test)]
+    pub fn fading(&self) -> bool {
+        self.shared.fading_out.load(Relaxed)
     }
 
     #[cfg(test)]
@@ -1257,6 +1336,7 @@ mod tests {
                 epoch: 0,
                 rate: 48_000,
                 channels: 2,
+                gain: 1.0,
                 end: false,
             };
             pcm.try_send(chunk).is_ok()
@@ -1278,8 +1358,57 @@ mod tests {
             epoch,
             rate: 48_000,
             channels: 2,
+            gain: 1.0,
             end: false,
         }
+    }
+
+    #[test]
+    fn each_track_keeps_its_own_gain_and_the_switch_works_while_playing() {
+        let shared = Arc::new(Shared::default());
+        shared.even_volume.store(true, Relaxed);
+        let (pcm, chunks) = mpsc::sync_channel(QUEUED_CHUNKS);
+        let mut source = PcmSource::new(Arc::new(Mutex::new(chunks)), shared.clone(), Arc::new(|| {}));
+        let quiet = |gain: f32, start_ms| Chunk {
+            samples: vec![1.0; 4_000],
+            gain,
+            ..lone_chunk(0, start_ms)
+        };
+        pcm.try_send(quiet(0.5, 0)).unwrap();
+        pcm.try_send(quiet(0.25, 100)).unwrap();
+        let heard: Vec<f32> = source.by_ref().skip(SILENCE_SAMPLES).take(8_000).collect();
+        assert_eq!(heard[0], 0.5);
+        assert_eq!(heard[3_999], 0.5);
+        assert!(heard[4_000] < 0.5 && heard[4_000] > 0.25);
+        assert_eq!(heard[7_999], 0.25);
+        shared.even_volume.store(false, Relaxed);
+        pcm.try_send(quiet(0.25, 200)).unwrap();
+        let after: Vec<f32> = source.by_ref().take(4_000).collect();
+        assert_eq!(after[3_999], 1.0);
+    }
+
+    #[test]
+    fn the_sleep_fade_reaches_silence_and_comes_back_after_restoring() {
+        let shared = Arc::new(Shared::default());
+        let (pcm, chunks) = mpsc::sync_channel(QUEUED_CHUNKS);
+        let mut source = PcmSource::new(Arc::new(Mutex::new(chunks)), shared.clone(), Arc::new(|| {}));
+        let loud = |start_ms| Chunk {
+            samples: vec![1.0; 9_600],
+            ..lone_chunk(0, start_ms)
+        };
+        pcm.try_send(loud(0)).unwrap();
+        pcm.try_send(loud(100)).unwrap();
+        pcm.try_send(loud(200)).unwrap();
+        assert_eq!(source.by_ref().skip(SILENCE_SAMPLES).take(1).next(), Some(1.0));
+        shared.fade_ms.store(50, Relaxed);
+        shared.fading_out.store(true, Relaxed);
+        let faded: Vec<f32> = source.by_ref().take(9_599 + 9_600).collect();
+        assert!(faded[9_599 + 2_000] < 1.0 && faded[9_599 + 2_000] > 0.0);
+        assert_eq!(*faded.last().unwrap(), 0.0);
+        shared.fading_out.store(false, Relaxed);
+        pcm.try_send(loud(300)).unwrap();
+        let back: Vec<f32> = source.by_ref().take(9_600 + 500).collect();
+        assert_eq!(*back.last().unwrap(), 1.0);
     }
 
     #[test]
@@ -1420,6 +1549,7 @@ mod tests {
             len: 1,
             duration_ms: 1,
             opus: true,
+            gain: 1.0,
             fallback: None,
         };
         urls.lock().unwrap().insert("a".to_owned(), (Instant::now(), stream));

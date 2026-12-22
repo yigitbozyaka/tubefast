@@ -152,6 +152,7 @@ impl Playback {
         self.repeat
     }
 
+        player.set_even_volume(saved.normalize_volume);
     pub fn shuffle(&self) -> bool {
         self.shuffle
     }

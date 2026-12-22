@@ -113,6 +113,7 @@ pub struct Saved {
     pub overlay_position: Option<[f32; 2]>,
     pub overlay_controls: bool,
     pub overlay_next_up: bool,
+    pub normalize_volume: bool,
     pub notes_seen: String,
     pub browser: String,
     pub beta_updates: bool,
@@ -221,6 +222,7 @@ impl Default for Saved {
             overlay_position: None,
             overlay_controls: true,
             overlay_next_up: true,
+            normalize_volume: true,
             notes_seen: String::new(),
             browser: String::new(),
             beta_updates: false,
@@ -358,6 +360,8 @@ pub enum Action {
     OverlaySnapped,
     OverlayControls(bool),
     OverlayNextUp(bool),
+    EvenVolume(bool),
+    Sleep(SleepChoice),
 }
 
 enum Event {
@@ -1587,6 +1591,11 @@ impl App {
             Action::Like(item) => {
                 let liked = !self.saved.liked.iter().any(|known| known.key() == item.key());
                 toggle(&mut self.saved.liked, item.clone());
+            Action::EvenVolume(even) => {
+                self.saved.normalize_volume = even;
+                playback.player.set_even_volume(even);
+            }
+            Action::Sleep(choice) => playback.set_sleep(choice),
                 if self.yt.signed_in() && item.is_song() {
                     self.background(move |yt| {
                         let problem = yt.rate(&item.video_id, liked).err()?;

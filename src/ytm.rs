@@ -162,6 +162,7 @@ pub struct Stream {
     pub len: u64,
     pub duration_ms: u64,
     pub opus: bool,
+    pub gain: f32,
     pub fallback: Option<Box<Stream>>,
 }
 
@@ -1106,10 +1107,21 @@ fn audio(response: &Value) -> Option<Stream> {
             len: declared_length(format),
             duration_ms: format["approxDurationMs"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
             opus: itag == OPUS_ITAG,
+            gain: loudness_gain(response, format),
             fallback: None,
         })
     };
     choose_stream(find(OPUS_ITAG), find(AAC_ITAG))
+}
+
+fn loudness_gain(response: &Value, format: &Value) -> f32 {
+    let reported = format["loudnessDb"]
+        .as_f64()
+        .or_else(|| response["playerConfig"]["audioConfig"]["loudnessDb"].as_f64());
+    match reported {
+        Some(db) if db.is_finite() => 10f64.powf(-db.max(0.0) / 20.0) as f32,
+        _ => 1.0,
+    }
 }
 
 fn declared_length(format: &Value) -> u64 {
@@ -2209,5 +2221,18 @@ mod tests {
         assert!(both.opus && both.fallback.is_some_and(|aac| aac.len == 10));
         let neither = audio(&response(vec![format(OPUS_ITAG, None), format(AAC_ITAG, None)])).unwrap();
         assert!(neither.opus && neither.fallback.is_some());
+    }
+
+    #[test]
+    fn loudness_gain_only_turns_loud_songs_down() {
+        let none = json!({});
+        let format = |db: Value| json!({ "loudnessDb": db });
+        assert_eq!(loudness_gain(&none, &none), 1.0);
+        assert_eq!(loudness_gain(&none, &format(json!(-3.0))), 1.0);
+        assert_eq!(loudness_gain(&none, &format(json!("loud"))), 1.0);
+        assert!((loudness_gain(&none, &format(json!(6.0))) - 0.501).abs() < 0.001);
+        let config = json!({ "playerConfig": { "audioConfig": { "loudnessDb": 20.0 } } });
+        assert!((loudness_gain(&config, &none) - 0.1).abs() < 0.001);
+        assert!((loudness_gain(&config, &format(json!(6.0))) - 0.501).abs() < 0.001);
     }
 }

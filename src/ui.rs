@@ -2651,6 +2651,18 @@ fn hotkey_section(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
 fn window_section(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
     let card = section(ui, "Window", 2.0 * CARD_PAD + 2.0 * SETTING_ROW, |ui| {
         let size = vec2(ui.available_width(), SETTING_ROW);
+fn audio_section(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
+    let card = section(ui, "Audio", 2.0 * CARD_PAD + SETTING_ROW, |ui| {
+        let size = vec2(ui.available_width(), SETTING_ROW);
+        if switch_row(ui, size, icon::WAVEFORM, "Even volume", app.saved.normalize_volume) {
+            out.push(Action::EvenVolume(!app.saved.normalize_volume));
+        }
+    });
+    let text = "Turns loud songs down so every song plays at a similar volume.";
+    let at = pos2(card.left() + 4.0, card.bottom() + SECTION_GAP / 2.0);
+    label(ui, at, Align2::LEFT_CENTER, text, sans(12.0), FAINT, card.width());
+}
+
         if switch_row(ui, size, icon::APP_WINDOW, "Minimize to tray on close", app.saved.hide_on_close) {
             out.push(Action::HideOnClose(!app.saved.hide_on_close));
         }
@@ -4029,6 +4041,7 @@ fn settings(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
     discord_section(ui, app, out);
     translation_section(ui, app, out);
     hotkey_section(ui, app, out);
+    audio_section(ui, app, out);
     window_section(ui, app, out);
     overlay_section(ui, app, out);
     updates_section(ui, app, out);
