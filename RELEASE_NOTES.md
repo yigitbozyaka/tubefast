@@ -1,23 +1,11 @@
-- Pausing while a song is still loading now works, and the button shows paused right away
-- Jumping to a position in a song that fails now reopens the song there instead of going silent
-- After a lost connection, playback resumes without repeating the last half second
-- Songs that appear twice in a queue play the one you clicked, and the next song is prepared after every queue change
-- Search answers in about 200 ms after you stop typing, Enter searches at once, and the previous results stay on screen, dimmed, while new ones load
-- Late answers from before a refresh, sign-out or account switch can no longer show up on the wrong page
-- Covers and the signed-out home page are remembered on disk, so the second start shows them at once
-- The page colour now follows the most vivid colour of the cover, so dark covers no longer turn everything grey
-- The empty queue panel stays out of the way, and in a narrow window a search or a click on a page brings it back in front
-- Home has bigger headings, roomier rows and a continue card when there is a single pick
-- Lyrics are larger and easier to read, and scrolling them by hand shows a Follow lyrics button
-- Cards, rows and buttons press in slightly when clicked, and long queues scroll more smoothly
-- Shortcut hints show the key of your system, and Cmd or Ctrl K selects the search text
-- Pages and the now playing screen glow with the colour of the cover again, and a thin see-through gap beside the sidebar is gone
-- Lyrics fade at the edges and the Follow lyrics button sits inside the lyrics panel
-- Fancy letters in artist names show up instead of empty boxes
-- Even volume turns loud songs down so every song plays at a similar level, and it can be switched off in Settings
-- A sleep timer in the player bar pauses the music after 15 to 60 minutes or at the end of the song, fading out softly
-- The sleep timer set to the end of the song now moves to the next song and waits there, ready to play
-- Tubefast opens faster because the sound output is prepared in the background
-- Tubefast lets go of the sound device after 10 seconds of pause, so it uses no CPU while idle and your Mac can sleep
-- Songs now run straight into the next one, so live albums and mixes play without a pause in between
-- If the queue runs out before the radio songs arrive, playback now carries on as soon as they do
+- Songs now run straight into the next one, so live albums and mixes play without a pause
+- Even volume turns loud songs down so they match the rest, with a switch in Settings
+- A new sleep timer in the player bar pauses the music after 15 to 60 minutes or at the end of the song
+- Playback copes better with pausing while a song loads, failed jumps, lost connections, repeated songs and a queue that runs out
+- Tubefast opens faster, and from the second start covers and the signed-out home page show at once
+- Search results appear about 0.7 seconds after your last key, Enter searches at once, and late answers no longer land on the wrong page
+- While paused, Tubefast lets go of the sound device after 10 seconds, so it stops using the processor and your Mac can sleep
+- Pages take the most vivid colour of the cover, so dark covers no longer turn everything grey
+- Lyrics are larger and easier to read, with a Follow lyrics button after you scroll
+- Home is roomier with bigger headings, the empty queue panel stays out of the way, and buttons press in when clicked
+- Fancy letters in artist names no longer show as empty boxes, and shortcut hints show the keys of your system
