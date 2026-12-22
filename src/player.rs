@@ -3045,8 +3045,12 @@ mod tests {
     };
 
     fn fake_output() -> (Output, Fake) {
+        fake_output_with(QUICK)
+    }
+
+    fn fake_output_with(timing: Timing) -> (Output, Fake) {
         let fake = Fake::default();
-        (Output::start(fake.clone(), QUICK, Arc::new(|| {})), fake)
+        (Output::start(fake.clone(), timing, Arc::new(|| {})), fake)
     }
 
     fn next_event(output: &Output) -> Event {
@@ -3067,22 +3071,23 @@ mod tests {
         assert_eq!(opened(&fake), 0);
         output.orders.send(Order::Play).unwrap();
         assert!(matches!(next_event(&output), Event::Opened(_)));
+        let paused = Instant::now();
         output.orders.send(Order::Pause).unwrap();
-        std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(closed(&fake), 0);
         assert!(matches!(next_event(&output), Event::Closed));
+        assert!(paused.elapsed() >= QUICK.release_after);
         assert_eq!((opened(&fake), closed(&fake)), (1, 1));
     }
 
     #[test]
     fn playing_again_before_the_delay_keeps_the_output() {
-        let (output, fake) = fake_output();
+        let release_after = Duration::from_secs(1);
+        let (output, fake) = fake_output_with(Timing { release_after, ..QUICK });
         output.orders.send(Order::Play).unwrap();
         assert!(matches!(next_event(&output), Event::Opened(_)));
         output.orders.send(Order::Pause).unwrap();
         std::thread::sleep(Duration::from_millis(40));
         output.orders.send(Order::Play).unwrap();
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(release_after + Duration::from_millis(250));
         assert_eq!((opened(&fake), closed(&fake)), (1, 0));
         assert!(output.events.try_recv().is_err());
     }
