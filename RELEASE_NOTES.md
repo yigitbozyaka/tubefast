@@ -1,13 +1,7 @@
-- New Library page for your playlists, albums, artists, liked songs and folders, and a sidebar you can pin, reorder, group into folders and shrink to an icon rail
-- The collapsed sidebar has a visible button to open it again, and the now playing panel on the right can be hidden, shown and resized
-- Lyrics can be translated line by line with your own DeepL key, under the original lines, off until you turn it on
-- New Beta updates switch in Settings to try early builds. Turning it off on a beta lets you stay put or go back to the latest stable release, with your data backed up first
-- On Linux the interface follows your desktop's scaling, such as Xfce's 2x, so text no longer looks tiny
-- Settings has a Scale row to make everything larger or smaller, and Ctrl + and Ctrl - change it too
-- On Linux Wayland, closing the window to the tray now really hides it, and Quit in the tray menu works even when the window is minimized
-- The queue panel shows the whole queue, including songs that already played, and you can click any song to jump to it
-- Turning shuffle off puts the queue back in its normal order
-- Album names on an artist page open the album, and the artist name on an album page opens the artist
-- Podcasts and videos play their original audio instead of an automatically dubbed language
-- Songs that are no longer available are skipped
-- The Windows download is about 17 percent smaller
+- Songs no longer stop after about a minute when YouTube drops the stream
+- Gapless playback: albums and mixes run straight into the next song
+- Even volume keeps loud songs in line, with a switch in Settings
+- A sleep timer in the player bar
+- Every page glows in the colour of the cover, and lyrics are larger
+- Covers and the home page show at once from the second start
+- No processor use while nothing plays

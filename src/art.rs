@@ -1,3 +1,4 @@
+use crate::cache::Store;
 use crate::ytm;
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureId, TextureOptions};
 use std::cell::RefCell;
@@ -18,8 +19,10 @@ const RETRY_AFTER: Duration = Duration::from_secs(20);
 const SIZES: [u32; 5] = [8, 64, 128, 256, 512];
 
 type Sized = (String, u32);
-type Jobs = Arc<(Mutex<VecDeque<Sized>>, Condvar)>;
-type Loaded = (Sized, Option<(ColorImage, Color32)>);
+type Job = (Sized, u64);
+type Jobs = Arc<(Mutex<VecDeque<Job>>, Condvar)>;
+type Decoded = Option<(ColorImage, Color32)>;
+type Loaded = (Sized, Option<Decoded>);
 
 #[derive(Clone, Copy)]
 pub struct Picture {
@@ -52,26 +55,32 @@ pub struct Art {
     jobs: Jobs,
     closed: Arc<AtomicBool>,
     loaded: Receiver<Loaded>,
+    disk: Option<Arc<Store>>,
 }
 
 impl Art {
-    pub fn new(wake: impl Fn() + Send + Sync + 'static, agent: ureq::Agent) -> Self {
-        Self::start(Some((Arc::new(wake), agent)))
+    pub fn new(wake: impl Fn() + Send + Sync + 'static, agent: ureq::Agent, disk: Option<Arc<Store>>) -> Self {
+        Self::start(Some((Arc::new(wake), agent, disk)))
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(any(test, all(unix, not(target_os = "macos"))))]
     pub fn idle() -> Self {
         Self::start(None)
     }
 
-    fn start(workers: Option<(Wake, ureq::Agent)>) -> Self {
+    fn start(workers: Option<(Wake, ureq::Agent, Option<Arc<Store>>)>) -> Self {
         let jobs = Jobs::default();
         let closed = Arc::new(AtomicBool::new(false));
         let (sender, loaded) = mpsc::channel();
-        if let Some((wake, agent)) = workers {
+        let store = workers.as_ref().and_then(|(_, _, disk)| disk.clone());
+        if let Some((wake, agent, disk)) = workers {
+            if let Some(disk) = &disk {
+                disk.prune_later();
+            }
             for _ in 0..WORKERS {
                 let (wake, agent, jobs, sender, closed) = (wake.clone(), agent.clone(), jobs.clone(), sender.clone(), closed.clone());
-                std::thread::spawn(move || work(wake, agent, jobs, sender, closed));
+                let disk = disk.clone();
+                std::thread::spawn(move || work(wake, agent, disk, jobs, sender, closed));
             }
         }
         Self {
@@ -79,7 +88,13 @@ impl Art {
             jobs,
             closed,
             loaded,
+            disk: store,
         }
+    }
+
+    #[cfg(feature = "capture")]
+    pub fn loading(&self) -> bool {
+        self.cache.borrow().slots.values().any(|slot| matches!(slot, Slot::Loading))
     }
 
     pub fn begin_frame(&self, ctx: &egui::Context) {
@@ -88,6 +103,12 @@ impl Art {
         let frame = cache.frame;
         let mut failed_loaded = false;
         while let Ok((key, result)) = self.loaded.try_recv() {
+            let Some(result) = result else {
+                if matches!(cache.slots.get(&key), Some(Slot::Loading)) {
+                    cache.slots.remove(&key);
+                }
+                continue;
+            };
             let slot = match result {
                 Some((image, tint)) => {
                     let bytes = image.width() * image.height() * 4;
@@ -151,13 +172,14 @@ impl Art {
             _ => {}
         }
         cache.slots.insert(key.clone(), Slot::Loading);
+        let epoch = self.disk.as_ref().map_or(0, |disk| disk.epoch());
         let dropped = {
             let mut queue = self.jobs.0.lock().unwrap();
-            let dropped = enqueue(&mut queue, key);
+            let dropped = enqueue(&mut queue, (key, epoch));
             self.jobs.1.notify_one();
             dropped
         };
-        if let Some(dropped) = dropped
+        if let Some((dropped, _)) = dropped
             && matches!(cache.slots.get(&dropped), Some(Slot::Loading))
         {
             cache.slots.remove(&dropped);
@@ -166,9 +188,9 @@ impl Art {
     }
 }
 
-fn enqueue(queue: &mut VecDeque<Sized>, key: Sized) -> Option<Sized> {
+fn enqueue(queue: &mut VecDeque<Job>, job: Job) -> Option<Job> {
     let dropped = (queue.len() >= MAX_QUEUED_JOBS).then(|| queue.pop_front()).flatten();
-    queue.push_back(key);
+    queue.push_back(job);
     dropped
 }
 
@@ -204,9 +226,9 @@ impl Drop for Art {
     }
 }
 
-fn work(wake: Wake, agent: ureq::Agent, jobs: Jobs, sender: Sender<Loaded>, closed: Arc<AtomicBool>) {
+fn work(wake: Wake, agent: ureq::Agent, disk: Option<Arc<Store>>, jobs: Jobs, sender: Sender<Loaded>, closed: Arc<AtomicBool>) {
     loop {
-        let key = {
+        let (key, epoch) = {
             let mut queue = jobs.0.lock().unwrap();
             loop {
                 if closed.load(Ordering::SeqCst) {
@@ -218,7 +240,7 @@ fn work(wake: Wake, agent: ureq::Agent, jobs: Jobs, sender: Sender<Loaded>, clos
                 }
             }
         };
-        let result = load(&agent, &key.0, key.1);
+        let result = serve(disk.as_ref(), &|url| download(&agent, url), &key, epoch);
         if sender.send((key, result)).is_err() {
             return;
         }
@@ -226,7 +248,7 @@ fn work(wake: Wake, agent: ureq::Agent, jobs: Jobs, sender: Sender<Loaded>, clos
     }
 }
 
-fn fetch(agent: &ureq::Agent, url: &str) -> Option<image::DynamicImage> {
+fn download(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     agent
         .get(url)
@@ -236,30 +258,100 @@ fn fetch(agent: &ureq::Agent, url: &str) -> Option<image::DynamicImage> {
         .take(MAX_DOWNLOAD_BYTES)
         .read_to_end(&mut bytes)
         .ok()?;
-    image::load_from_memory(&bytes).ok()
+    Some(bytes)
 }
 
-fn load(agent: &ureq::Agent, url: &str, px: u32) -> Option<(ColorImage, Color32)> {
-    let sharp = ytm::sharper(url, px).and_then(|sharp| fetch(agent, &sharp));
-    let decoded = sharp.or_else(|| fetch(agent, url))?;
+fn from_disk(disk: &Store, url: &str) -> Option<image::DynamicImage> {
+    let bytes = disk.read_art(url)?;
+    let decoded = image::load_from_memory(&bytes).ok();
+    if decoded.is_none() {
+        disk.forget_art(url);
+    }
+    decoded
+}
+
+fn from_network(
+    disk: Option<&Arc<Store>>,
+    epoch: u64,
+    download: &dyn Fn(&str) -> Option<Vec<u8>>,
+    url: &str,
+) -> Option<image::DynamicImage> {
+    let bytes = download(url)?;
+    let decoded = image::load_from_memory(&bytes).ok()?;
+    if let Some(disk) = disk {
+        disk.write_art(epoch, url, &bytes);
+    }
+    Some(decoded)
+}
+
+fn serve(disk: Option<&Arc<Store>>, download: &dyn Fn(&str) -> Option<Vec<u8>>, key: &Sized, epoch: u64) -> Option<Decoded> {
+    if disk.is_some_and(|disk| disk.epoch() != epoch) {
+        return None;
+    }
+    Some(load(disk, epoch, download, &key.0, key.1))
+}
+
+fn load(disk: Option<&Arc<Store>>, epoch: u64, download: &dyn Fn(&str) -> Option<Vec<u8>>, url: &str, px: u32) -> Decoded {
+    let sharp = ytm::sharper(url, px);
+    let candidates: Vec<&str> = sharp.as_deref().into_iter().chain([url]).collect();
+    let stored = disk.and_then(|disk| candidates.iter().find_map(|candidate| from_disk(disk, candidate)));
+    let decoded = stored.or_else(|| {
+        candidates
+            .iter()
+            .find_map(|candidate| from_network(disk, epoch, download, candidate))
+    })?;
     let side = decoded.width().min(decoded.height());
     let square = decoded.crop_imm((decoded.width() - side) / 2, (decoded.height() - side) / 2, side, side);
     let fitted = if side > px { square.thumbnail_exact(px, px) } else { square };
     let rgba = fitted.to_rgba8();
-    let mut sum = [0u64; 3];
-    let mut count = 0u64;
-    for pixel in rgba.pixels().step_by(5) {
-        for channel in 0..3 {
-            sum[channel] += pixel[channel] as u64;
-        }
-        count += 1;
-    }
-    let mean = sum.map(|total| (total / count.max(1)) as u8);
+    let tint = dominant_vivid(&rgba);
     let size = [rgba.width() as usize, rgba.height() as usize];
-    Some((
-        ColorImage::from_rgba_unmultiplied(size, &rgba),
-        Color32::from_rgb(mean[0], mean[1], mean[2]),
-    ))
+    Some((ColorImage::from_rgba_unmultiplied(size, &rgba), tint))
+}
+
+const HUE_BINS: usize = 24;
+pub const NEUTRAL_TINT: Color32 = Color32::from_rgb(20, 21, 24);
+const MIN_VIVID_SHARE: f32 = 0.004;
+
+fn dominant_vivid(image: &image::RgbaImage) -> Color32 {
+    let mut weight = [0f32; HUE_BINS];
+    let mut sum = [[0f32; 3]; HUE_BINS];
+    let step = (image.width() * image.height() / 4096).max(1) as usize;
+    let mut count = 0f32;
+    for pixel in image.pixels().step_by(step) {
+        count += 1.0;
+        if pixel[3] < 128 {
+            continue;
+        }
+        let rgb = [pixel[0] as f32 / 255.0, pixel[1] as f32 / 255.0, pixel[2] as f32 / 255.0];
+        let high = rgb[0].max(rgb[1]).max(rgb[2]);
+        let low = rgb[0].min(rgb[1]).min(rgb[2]);
+        let spread = high - low;
+        let saturation = if high > 0.0 { spread / high } else { 0.0 };
+        if high < 0.2 || saturation < 0.25 || (high > 0.9 && saturation < 0.35) {
+            continue;
+        }
+        let hue = if high == rgb[0] {
+            ((rgb[1] - rgb[2]) / spread).rem_euclid(6.0)
+        } else if high == rgb[1] {
+            (rgb[2] - rgb[0]) / spread + 2.0
+        } else {
+            (rgb[0] - rgb[1]) / spread + 4.0
+        };
+        let bin = ((hue / 6.0 * HUE_BINS as f32) as usize).min(HUE_BINS - 1);
+        let strength = saturation * saturation * high;
+        weight[bin] += strength;
+        for (total, value) in sum[bin].iter_mut().zip(rgb) {
+            *total += value * strength;
+        }
+    }
+    let score = |bin: usize| weight[bin] + 0.5 * (weight[(bin + 1) % HUE_BINS] + weight[(bin + HUE_BINS - 1) % HUE_BINS]);
+    let best = (0..HUE_BINS).max_by(|a, b| score(*a).total_cmp(&score(*b))).unwrap_or(0);
+    if weight[best] / count.max(1.0) < MIN_VIVID_SHARE {
+        return NEUTRAL_TINT;
+    }
+    let channel = |index: usize| (sum[best][index] / weight[best] * 255.0).round() as u8;
+    Color32::from_rgb(channel(0), channel(1), channel(2))
 }
 
 #[cfg(test)]
@@ -268,13 +360,14 @@ mod tests {
 
     #[test]
     fn artwork_queue_drops_oldest_when_full() {
-        let mut queue: VecDeque<Sized> = (0..MAX_QUEUED_JOBS).map(|index| (index.to_string(), 64)).collect();
+        let job = |name: &str| ((name.to_owned(), 64), 0);
+        let mut queue: VecDeque<Job> = (0..MAX_QUEUED_JOBS).map(|index| job(&index.to_string())).collect();
 
-        let dropped = enqueue(&mut queue, ("new".to_owned(), 64));
+        let dropped = enqueue(&mut queue, job("new"));
 
-        assert_eq!(dropped, Some(("0".to_owned(), 64)));
+        assert_eq!(dropped, Some(job("0")));
         assert_eq!(queue.len(), MAX_QUEUED_JOBS);
-        assert_eq!(queue.pop_back(), Some(("new".to_owned(), 64)));
+        assert_eq!(queue.pop_back(), Some(job("new")));
     }
 
     #[test]
@@ -294,5 +387,114 @@ mod tests {
 
         assert_eq!(cache.slots.len(), MAX_FAILED);
         assert!(!cache.slots.contains_key(&("expired".to_owned(), 64)));
+    }
+
+    fn image_of(pixels: &[([u8; 3], usize)]) -> image::RgbaImage {
+        let all: Vec<[u8; 3]> = pixels
+            .iter()
+            .flat_map(|(color, count)| std::iter::repeat_n(*color, *count))
+            .collect();
+        image::RgbaImage::from_fn(all.len() as u32, 1, |x, _| {
+            let color = all[x as usize];
+            image::Rgba([color[0], color[1], color[2], 255])
+        })
+    }
+
+    #[test]
+    fn black_cover_with_gold_accent_gives_gold() {
+        let tint = dominant_vivid(&image_of(&[([5, 5, 6], 800), ([230, 170, 40], 120), ([180, 190, 200], 80)]));
+
+        assert!(tint.r() > 200 && tint.g() > 140 && tint.b() < 80);
+    }
+
+    #[test]
+    fn covers_without_vivid_colour_give_a_dark_neutral() {
+        for pixels in [[([4, 4, 4], 900)], [([245, 245, 245], 900)], [([128, 128, 128], 900)]] {
+            assert_eq!(dominant_vivid(&image_of(&pixels)), NEUTRAL_TINT);
+        }
+    }
+
+    #[test]
+    fn saturated_cover_keeps_its_hue() {
+        let tint = dominant_vivid(&image_of(&[([20, 60, 230], 500), ([250, 250, 250], 400)]));
+
+        assert!(tint.b() > 200 && tint.r() < 60);
+    }
+
+    fn png() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([200, 40, 40, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    fn disk(name: &str) -> Arc<Store> {
+        let folder = std::env::temp_dir().join(format!("tubefast-art-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        Store::in_folder_for_tests(&folder)
+    }
+
+    #[test]
+    fn second_start_makes_no_requests_for_cached_art() {
+        let disk = disk("warm");
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let download = |_: &str| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(png())
+        };
+
+        assert!(load(Some(&disk), disk.epoch(), &download, "https://example.com/a.png", 64).is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(load(Some(&disk), disk.epoch(), &download, "https://example.com/a.png", 64).is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn corrupt_disk_entry_is_deleted_and_fetched_once() {
+        let disk = disk("corrupt");
+        disk.write_art(disk.epoch(), "https://example.com/b.png", b"not an image");
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let download = |_: &str| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(png())
+        };
+
+        assert!(load(Some(&disk), disk.epoch(), &download, "https://example.com/b.png", 64).is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let healed = disk.read_art("https://example.com/b.png").unwrap();
+        assert!(image::load_from_memory(&healed).is_ok());
+    }
+
+    #[test]
+    fn a_cover_asked_for_before_sign_out_is_neither_fetched_nor_stored_after_it() {
+        let disk = disk("signed-out");
+        let asked = disk.epoch();
+        let key = ("https://example.com/d.png".to_owned(), 64);
+        disk.invalidate();
+        disk.wipe();
+
+        let served = serve(Some(&disk), &|_| panic!("an obsolete job reached the network"), &key, asked);
+
+        assert!(served.is_none());
+        assert_eq!(disk.art_bytes(), 0);
+        assert!(serve(Some(&disk), &|_| Some(png()), &key, disk.epoch()).is_some_and(|art| art.is_some()));
+    }
+
+    #[test]
+    fn undecodable_download_is_not_stored() {
+        let disk = disk("junk");
+
+        assert!(
+            load(
+                Some(&disk),
+                disk.epoch(),
+                &|_| Some(b"junk".to_vec()),
+                "https://example.com/c.png",
+                64
+            )
+            .is_none()
+        );
+        assert!(disk.read_art("https://example.com/c.png").is_none());
     }
 }

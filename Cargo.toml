@@ -1,6 +1,6 @@
 [package]
 name = "tubefast"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
@@ -56,6 +56,9 @@ wayland-protocols = { version = "0.32", features = ["client", "staging", "unstab
 glutin = { version = "0.32", default-features = false, features = ["egl", "wayland"] }
 libc = "0.2"
 smithay-client-toolkit = { version = "0.20", default-features = false }
+
+[features]
+capture = []
 
 [profile.release]
 opt-level = "s"

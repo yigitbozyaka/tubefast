@@ -44,6 +44,7 @@ const AAC_ITAG: u64 = 140;
 const OPUS_ITAG: u64 = 251;
 const RELATED_ITEMS: usize = 18;
 const EXPLORE_ORDER: usize = 100;
+pub const FIRST_PUBLIC_ORDER: usize = EXPLORE_ORDER;
 const HOME_ORDER: usize = 200;
 const PERSONAL_PAGES: usize = 3;
 const LIKED_SONGS: &str = "VLLM";
@@ -114,7 +115,7 @@ impl Item {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Layout {
     Cards,
     Compact,
@@ -122,13 +123,13 @@ pub enum Layout {
     Top,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Target {
     pub browse_id: String,
     pub params: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Section {
     pub title: String,
     pub layout: Layout,
@@ -158,10 +159,23 @@ impl Page {
 #[derive(Clone)]
 pub struct Stream {
     pub url: String,
+    pub itag: u64,
     pub len: u64,
     pub duration_ms: u64,
     pub opus: bool,
+    pub gain: f32,
+    pub visitor: String,
     pub fallback: Option<Box<Stream>>,
+}
+
+impl Stream {
+    fn issued_to(mut self, visitor: String) -> Self {
+        if let Some(fallback) = &mut self.fallback {
+            fallback.visitor.clone_from(&visitor);
+        }
+        self.visitor = visitor;
+        self
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -313,6 +327,13 @@ impl Client {
 
     pub fn visitor(&self) -> String {
         self.visitor.lock().unwrap().clone()
+    }
+
+    pub fn retire_visitor(&self, refused: &str) {
+        let mut known = self.visitor.lock().unwrap();
+        if *known == refused {
+            known.clear();
+        }
     }
 
     pub fn set_session(&self, cookie: Option<String>) {
@@ -733,7 +754,9 @@ impl Client {
         if !current() {
             return Ok(None);
         }
-        audio(&response).map(Some).ok_or_else(|| stream_error(&response))
+        audio(&response)
+            .map(|stream| Some(stream.issued_to(self.visitor())))
+            .ok_or_else(|| stream_error(&response))
     }
 
     fn player(&self, video_id: &str, current: &impl Fn() -> bool) -> Result<Option<Value>, String> {
@@ -1079,6 +1102,7 @@ fn audio(response: &Value) -> Option<Stream> {
     let formats = response["streamingData"]["adaptiveFormats"]
         .as_array()
         .filter(|_| playable(response))?;
+    let has_length = |format: &Value| declared_length(format) > 0;
     let preferred = formats
         .iter()
         .filter(|format| matches!(format["itag"].as_u64(), Some(OPUS_ITAG | AAC_ITAG)) && format["url"].is_string())
@@ -1089,6 +1113,7 @@ fn audio(response: &Value) -> Option<Stream> {
                 .as_str()
                 .is_some_and(|name| name.to_lowercase().ends_with(" original"));
             (
+                has_length(format),
                 content.as_deref() == Some("original") || named_original,
                 !content.is_some_and(|kind| kind.starts_with("dubbed")),
                 track["audioIsDefault"] == true,
@@ -1098,17 +1123,43 @@ fn audio(response: &Value) -> Option<Stream> {
         let format = formats
             .iter()
             .find(|format| format["itag"].as_u64() == Some(itag) && format["audioTrack"]["id"] == preferred["audioTrack"]["id"])?;
-        let number = |key: &str| format[key].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
         Some(Stream {
             url: format["url"].as_str()?.to_owned(),
-            len: number("contentLength"),
-            duration_ms: number("approxDurationMs"),
+            itag,
+            len: declared_length(format),
+            duration_ms: format["approxDurationMs"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
             opus: itag == OPUS_ITAG,
+            gain: loudness_gain(response, format),
+            visitor: String::new(),
             fallback: None,
         })
     };
-    let aac = find(AAC_ITAG);
-    match find(OPUS_ITAG) {
+    choose_stream(find(OPUS_ITAG), find(AAC_ITAG))
+}
+
+fn loudness_gain(response: &Value, format: &Value) -> f32 {
+    let reported = format["loudnessDb"]
+        .as_f64()
+        .or_else(|| response["playerConfig"]["audioConfig"]["loudnessDb"].as_f64());
+    match reported {
+        Some(db) if db.is_finite() => 10f64.powf(-db.max(0.0) / 20.0) as f32,
+        _ => 1.0,
+    }
+}
+
+fn declared_length(format: &Value) -> u64 {
+    format["contentLength"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)
+}
+
+fn choose_stream(opus: Option<Stream>, aac: Option<Stream>) -> Option<Stream> {
+    let sized = |stream: &Stream| stream.len > 0;
+    let any_sized = opus.as_ref().is_some_and(sized) || aac.as_ref().is_some_and(sized);
+    let (opus, aac) = if any_sized {
+        (opus.filter(sized), aac.filter(sized))
+    } else {
+        (opus, aac)
+    };
+    match opus {
         Some(opus) => Some(Stream {
             fallback: aac.map(Box::new),
             ..opus
@@ -2172,5 +2223,48 @@ mod tests {
         } } }] } } });
         assert!(normalize_library_items(parse_page(&empty), LibrarySource::Artists).is_empty());
         assert_eq!(continuation(&empty), None);
+    }
+
+    #[test]
+    fn audio_skips_formats_without_a_usable_length_when_another_has_one() {
+        let format = |itag: u64, length: Option<&str>| {
+            let mut format = json!({ "itag": itag, "url": format!("https://x/{itag}") });
+            if let Some(length) = length {
+                format["contentLength"] = json!(length);
+            }
+            format
+        };
+        let response =
+            |formats: Vec<Value>| json!({ "playabilityStatus": { "status": "OK" }, "streamingData": { "adaptiveFormats": formats } });
+        let missing_opus = audio(&response(vec![format(OPUS_ITAG, None), format(AAC_ITAG, Some("10"))])).unwrap();
+        assert!(!missing_opus.opus && missing_opus.len == 10 && missing_opus.fallback.is_none());
+        let zero_aac = audio(&response(vec![format(OPUS_ITAG, Some("20")), format(AAC_ITAG, Some("0"))])).unwrap();
+        assert!(zero_aac.opus && zero_aac.len == 20 && zero_aac.fallback.is_none());
+        let both = audio(&response(vec![format(OPUS_ITAG, Some("20")), format(AAC_ITAG, Some("10"))])).unwrap();
+        assert!(both.opus && both.fallback.is_some_and(|aac| aac.len == 10));
+        let neither = audio(&response(vec![format(OPUS_ITAG, None), format(AAC_ITAG, None)])).unwrap();
+        assert!(neither.opus && neither.fallback.is_some());
+    }
+
+    #[test]
+    fn only_the_visitor_that_was_refused_is_replaced() {
+        let client = Client::new("first".to_owned());
+        client.retire_visitor("older");
+        assert_eq!(client.visitor(), "first");
+        client.retire_visitor("first");
+        assert_eq!(client.visitor(), "");
+    }
+
+    #[test]
+    fn loudness_gain_only_turns_loud_songs_down() {
+        let none = json!({});
+        let format = |db: Value| json!({ "loudnessDb": db });
+        assert_eq!(loudness_gain(&none, &none), 1.0);
+        assert_eq!(loudness_gain(&none, &format(json!(-3.0))), 1.0);
+        assert_eq!(loudness_gain(&none, &format(json!("loud"))), 1.0);
+        assert!((loudness_gain(&none, &format(json!(6.0))) - 0.501).abs() < 0.001);
+        let config = json!({ "playerConfig": { "audioConfig": { "loudnessDb": 20.0 } } });
+        assert!((loudness_gain(&config, &none) - 0.1).abs() < 0.001);
+        assert!((loudness_gain(&config, &format(json!(6.0))) - 0.501).abs() < 0.001);
     }
 }
