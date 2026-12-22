@@ -1,5 +1,6 @@
 use crate::app::Action;
 use crate::art::Art;
+use crate::cache::Store;
 use crate::ui::{self, OVERLAY_WIDTH, OverlayView};
 use eframe::egui::{self, Event, PointerButton, RawInput, Rect, pos2, vec2};
 use eframe::{egui_glow, glow};
@@ -91,7 +92,7 @@ pub struct Handle {
 }
 
 impl Handle {
-    pub fn start(agent: ureq::Agent) -> Option<Self> {
+    pub fn start(agent: ureq::Agent, disk: Option<Arc<Store>>) -> Option<Self> {
         let (commands, received) = mpsc::channel();
         let (reporter, reports) = mpsc::channel();
         let (wake, wake_read) = UnixStream::pair().ok()?;
@@ -101,7 +102,7 @@ impl Handle {
         let wake_for_egui = wake.try_clone().ok()?;
         let thread = std::thread::Builder::new()
             .name("overlay-wayland".to_owned())
-            .spawn(move || run(agent, received, reporter, wake_read, wake_for_egui, ready_sender))
+            .spawn(move || run(agent, disk, received, reporter, wake_read, wake_for_egui, ready_sender))
             .ok()?;
         if ready.recv().unwrap_or(false) {
             Some(Self {
@@ -537,13 +538,14 @@ delegate_registry!(Overlay);
 
 fn run(
     agent: ureq::Agent,
+    disk: Option<Arc<Store>>,
     commands: Receiver<Command>,
     reports: Sender<Report>,
     mut wake_read: UnixStream,
     wake_for_egui: UnixStream,
     ready: Sender<bool>,
 ) {
-    let setup = connect(agent, reports, wake_for_egui);
+    let setup = connect(agent, disk, reports, wake_for_egui);
     let (mut queue, mut overlay) = match setup {
         Ok(setup) => setup,
         Err(error) => {
@@ -562,7 +564,7 @@ fn run(
 
 type Setup = (EventQueue<Overlay>, Overlay);
 
-fn connect(agent: ureq::Agent, reports: Sender<Report>, wake: UnixStream) -> Result<Setup, String> {
+fn connect(agent: ureq::Agent, disk: Option<Arc<Store>>, reports: Sender<Report>, wake: UnixStream) -> Result<Setup, String> {
     let connection = Connection::connect_to_env().map_err(|error| format!("cannot reach the compositor: {error}"))?;
     let (globals, queue) = registry_queue_init::<Overlay>(&connection).map_err(|error| error.to_string())?;
     let qh = queue.handle();
@@ -595,6 +597,7 @@ fn connect(agent: ureq::Agent, reports: Sender<Report>, wake: UnixStream) -> Res
             move || egui.request_repaint()
         },
         agent,
+        disk,
     );
     let overlay = Overlay {
         registry: RegistryState::new(&globals),

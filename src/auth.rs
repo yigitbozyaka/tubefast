@@ -460,6 +460,22 @@ impl Saver {
         }
     }
 
+    pub fn drain(&self) {
+        let (done, waited) = std::sync::mpsc::channel();
+        self.submit(move || {
+            let _ = done.send(());
+        });
+        let _ = waited.recv();
+    }
+
+    pub fn settle(&mut self, used_again: bool) {
+        if used_again {
+            self.drain();
+        } else {
+            self.finish();
+        }
+    }
+
     pub fn finish(&mut self) {
         self.jobs = None;
         if let Some(worker) = self.worker.take() {
@@ -820,6 +836,24 @@ mod tests {
         let late = done.clone();
         saver.submit(move || late.lock().unwrap().push(9));
         assert_eq!(done.lock().unwrap().last(), Some(&9));
+    }
+
+    #[test]
+    fn a_saver_that_will_be_used_again_keeps_saving_off_the_callers_thread() {
+        let ran_on = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let job = |saver: &Saver| {
+            let ran_on = ran_on.clone();
+            saver.submit(move || ran_on.lock().unwrap().push(std::thread::current().id()));
+        };
+        let mut saver = Saver::new();
+        job(&saver);
+        saver.settle(true);
+        assert_eq!(ran_on.lock().unwrap().len(), 1);
+        job(&saver);
+        saver.settle(false);
+        let ran_on = ran_on.lock().unwrap();
+        assert_eq!(ran_on.len(), 2);
+        assert!(ran_on.iter().all(|thread| *thread != std::thread::current().id()));
     }
 
     #[test]

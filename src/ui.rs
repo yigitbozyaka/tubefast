@@ -763,7 +763,9 @@ pub fn layer_overlay(app: &App, open: bool) -> Vec<Action> {
         }
         return Vec::new();
     }
-    let started = app.layer_overlay.get_or_init(|| overlay_wayland::Handle::start(app.http_agent()));
+    let started = app
+        .layer_overlay
+        .get_or_init(|| overlay_wayland::Handle::start(app.http_agent(), app.art_store()));
     let Some(handle) = started else {
         return vec![Action::ToggleOverlay];
     };
@@ -5719,6 +5721,10 @@ fn tab(ui: &Ui, at: Pos2, text: &str, active: bool) -> Response {
     response
 }
 
+fn lyric_heights_key(track: Option<&str>, width: i32, romanized: bool, translated_into: Option<&str>, lines: usize) -> Id {
+    Id::new(("lyrics-heights", track, width, romanized, translated_into, lines))
+}
+
 fn lyrics_view(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
     let lyrics = match app.lyrics.as_ref().map(|(_, words)| words) {
         Some(Words::Ready(lyrics)) => lyrics,
@@ -5792,19 +5798,20 @@ fn lyrics_view(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
             ui.add_space(6.0);
         }
     }
-    let translations = match &app.translation {
-        Some((_, _, Translation::Ready(lines))) if translated && !app.translation_key.is_empty() => Some(lines),
-        _ => None,
+    let (language, translations) = match &app.translation {
+        Some((_, language, Translation::Ready(lines))) if translated && !app.translation_key.is_empty() => {
+            (Some(language.as_str()), Some(lines))
+        }
+        _ => (None, None),
     };
     let sense = if lyrics.synced { Sense::click() } else { Sense::hover() };
-    let heights_key = Id::new((
-        "lyrics-heights",
+    let heights_key = lyric_heights_key(
         app.lyrics.as_ref().map(|(track, _)| track.as_str()),
         width as i32,
         romanized,
-        translations.map(|lines| lines.len()),
+        language,
         lyrics.lines.len(),
-    ));
+    );
     let known: Option<Vec<f32>> = ui.data(|data| data.get_temp(heights_key));
     let mut measured = Vec::with_capacity(lyrics.lines.len());
     for (index, (start, line)) in lyrics.lines.iter().enumerate() {
@@ -6644,6 +6651,13 @@ fn release_notes(app: &App, ctx: &egui::Context, out: &mut Vec<Action>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lyric_heights_are_measured_again_for_another_translation_language() {
+        let turkish = lyric_heights_key(Some("song"), 320, false, Some("TR"), 40);
+        assert_ne!(turkish, lyric_heights_key(Some("song"), 320, false, Some("DE"), 40));
+        assert_ne!(turkish, lyric_heights_key(Some("song"), 320, false, None, 40));
+    }
 
     #[test]
     fn the_overlay_shrinks_with_what_it_hides() {

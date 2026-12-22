@@ -19,8 +19,10 @@ const RETRY_AFTER: Duration = Duration::from_secs(20);
 const SIZES: [u32; 5] = [8, 64, 128, 256, 512];
 
 type Sized = (String, u32);
-type Jobs = Arc<(Mutex<VecDeque<Sized>>, Condvar)>;
-type Loaded = (Sized, Option<(ColorImage, Color32)>);
+type Job = (Sized, u64);
+type Jobs = Arc<(Mutex<VecDeque<Job>>, Condvar)>;
+type Decoded = Option<(ColorImage, Color32)>;
+type Loaded = (Sized, Option<Decoded>);
 
 #[derive(Clone, Copy)]
 pub struct Picture {
@@ -53,6 +55,7 @@ pub struct Art {
     jobs: Jobs,
     closed: Arc<AtomicBool>,
     loaded: Receiver<Loaded>,
+    disk: Option<Arc<Store>>,
 }
 
 impl Art {
@@ -60,7 +63,7 @@ impl Art {
         Self::start(Some((Arc::new(wake), agent, disk)))
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(any(test, all(unix, not(target_os = "macos"))))]
     pub fn idle() -> Self {
         Self::start(None)
     }
@@ -69,6 +72,7 @@ impl Art {
         let jobs = Jobs::default();
         let closed = Arc::new(AtomicBool::new(false));
         let (sender, loaded) = mpsc::channel();
+        let store = workers.as_ref().and_then(|(_, _, disk)| disk.clone());
         if let Some((wake, agent, disk)) = workers {
             if let Some(disk) = &disk {
                 disk.prune_later();
@@ -84,6 +88,7 @@ impl Art {
             jobs,
             closed,
             loaded,
+            disk: store,
         }
     }
 
@@ -98,6 +103,12 @@ impl Art {
         let frame = cache.frame;
         let mut failed_loaded = false;
         while let Ok((key, result)) = self.loaded.try_recv() {
+            let Some(result) = result else {
+                if matches!(cache.slots.get(&key), Some(Slot::Loading)) {
+                    cache.slots.remove(&key);
+                }
+                continue;
+            };
             let slot = match result {
                 Some((image, tint)) => {
                     let bytes = image.width() * image.height() * 4;
@@ -161,13 +172,14 @@ impl Art {
             _ => {}
         }
         cache.slots.insert(key.clone(), Slot::Loading);
+        let epoch = self.disk.as_ref().map_or(0, |disk| disk.epoch());
         let dropped = {
             let mut queue = self.jobs.0.lock().unwrap();
-            let dropped = enqueue(&mut queue, key);
+            let dropped = enqueue(&mut queue, (key, epoch));
             self.jobs.1.notify_one();
             dropped
         };
-        if let Some(dropped) = dropped
+        if let Some((dropped, _)) = dropped
             && matches!(cache.slots.get(&dropped), Some(Slot::Loading))
         {
             cache.slots.remove(&dropped);
@@ -176,9 +188,9 @@ impl Art {
     }
 }
 
-fn enqueue(queue: &mut VecDeque<Sized>, key: Sized) -> Option<Sized> {
+fn enqueue(queue: &mut VecDeque<Job>, job: Job) -> Option<Job> {
     let dropped = (queue.len() >= MAX_QUEUED_JOBS).then(|| queue.pop_front()).flatten();
-    queue.push_back(key);
+    queue.push_back(job);
     dropped
 }
 
@@ -216,7 +228,7 @@ impl Drop for Art {
 
 fn work(wake: Wake, agent: ureq::Agent, disk: Option<Arc<Store>>, jobs: Jobs, sender: Sender<Loaded>, closed: Arc<AtomicBool>) {
     loop {
-        let key = {
+        let (key, epoch) = {
             let mut queue = jobs.0.lock().unwrap();
             loop {
                 if closed.load(Ordering::SeqCst) {
@@ -228,7 +240,7 @@ fn work(wake: Wake, agent: ureq::Agent, disk: Option<Arc<Store>>, jobs: Jobs, se
                 }
             }
         };
-        let result = load(disk.as_ref(), &|url| download(&agent, url), &key.0, key.1);
+        let result = serve(disk.as_ref(), &|url| download(&agent, url), &key, epoch);
         if sender.send((key, result)).is_err() {
             return;
         }
@@ -272,10 +284,16 @@ fn from_network(
     Some(decoded)
 }
 
-fn load(disk: Option<&Arc<Store>>, download: &dyn Fn(&str) -> Option<Vec<u8>>, url: &str, px: u32) -> Option<(ColorImage, Color32)> {
+fn serve(disk: Option<&Arc<Store>>, download: &dyn Fn(&str) -> Option<Vec<u8>>, key: &Sized, epoch: u64) -> Option<Decoded> {
+    if disk.is_some_and(|disk| disk.epoch() != epoch) {
+        return None;
+    }
+    Some(load(disk, epoch, download, &key.0, key.1))
+}
+
+fn load(disk: Option<&Arc<Store>>, epoch: u64, download: &dyn Fn(&str) -> Option<Vec<u8>>, url: &str, px: u32) -> Decoded {
     let sharp = ytm::sharper(url, px);
     let candidates: Vec<&str> = sharp.as_deref().into_iter().chain([url]).collect();
-    let epoch = disk.map_or(0, |disk| disk.epoch());
     let stored = disk.and_then(|disk| candidates.iter().find_map(|candidate| from_disk(disk, candidate)));
     let decoded = stored.or_else(|| {
         candidates
@@ -342,13 +360,14 @@ mod tests {
 
     #[test]
     fn artwork_queue_drops_oldest_when_full() {
-        let mut queue: VecDeque<Sized> = (0..MAX_QUEUED_JOBS).map(|index| (index.to_string(), 64)).collect();
+        let job = |name: &str| ((name.to_owned(), 64), 0);
+        let mut queue: VecDeque<Job> = (0..MAX_QUEUED_JOBS).map(|index| job(&index.to_string())).collect();
 
-        let dropped = enqueue(&mut queue, ("new".to_owned(), 64));
+        let dropped = enqueue(&mut queue, job("new"));
 
-        assert_eq!(dropped, Some(("0".to_owned(), 64)));
+        assert_eq!(dropped, Some(job("0")));
         assert_eq!(queue.len(), MAX_QUEUED_JOBS);
-        assert_eq!(queue.pop_back(), Some(("new".to_owned(), 64)));
+        assert_eq!(queue.pop_back(), Some(job("new")));
     }
 
     #[test]
@@ -425,9 +444,9 @@ mod tests {
             Some(png())
         };
 
-        assert!(load(Some(&disk), &download, "https://example.com/a.png", 64).is_some());
+        assert!(load(Some(&disk), disk.epoch(), &download, "https://example.com/a.png", 64).is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(load(Some(&disk), &download, "https://example.com/a.png", 64).is_some());
+        assert!(load(Some(&disk), disk.epoch(), &download, "https://example.com/a.png", 64).is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
@@ -441,17 +460,41 @@ mod tests {
             Some(png())
         };
 
-        assert!(load(Some(&disk), &download, "https://example.com/b.png", 64).is_some());
+        assert!(load(Some(&disk), disk.epoch(), &download, "https://example.com/b.png", 64).is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let healed = disk.read_art("https://example.com/b.png").unwrap();
         assert!(image::load_from_memory(&healed).is_ok());
     }
 
     #[test]
+    fn a_cover_asked_for_before_sign_out_is_neither_fetched_nor_stored_after_it() {
+        let disk = disk("signed-out");
+        let asked = disk.epoch();
+        let key = ("https://example.com/d.png".to_owned(), 64);
+        disk.invalidate();
+        disk.wipe();
+
+        let served = serve(Some(&disk), &|_| panic!("an obsolete job reached the network"), &key, asked);
+
+        assert!(served.is_none());
+        assert_eq!(disk.art_bytes(), 0);
+        assert!(serve(Some(&disk), &|_| Some(png()), &key, disk.epoch()).is_some_and(|art| art.is_some()));
+    }
+
+    #[test]
     fn undecodable_download_is_not_stored() {
         let disk = disk("junk");
 
-        assert!(load(Some(&disk), &|_| Some(b"junk".to_vec()), "https://example.com/c.png", 64).is_none());
+        assert!(
+            load(
+                Some(&disk),
+                disk.epoch(),
+                &|_| Some(b"junk".to_vec()),
+                "https://example.com/c.png",
+                64
+            )
+            .is_none()
+        );
         assert!(disk.read_art("https://example.com/c.png").is_none());
     }
 }

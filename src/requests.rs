@@ -79,7 +79,9 @@ impl<K: PartialEq> SearchGate<K> {
             self.running += 1;
             return (true, None);
         }
-        (false, self.waiting.replace(key))
+        let displaced = self.waiting.take().filter(|waiting| *waiting != key);
+        self.waiting = Some(key);
+        (false, displaced)
     }
 
     pub fn finished(&mut self) -> Option<K> {
@@ -200,6 +202,16 @@ mod tests {
         assert_eq!(gate.admit("x"), (true, None));
         assert_eq!(gate.admit("y"), (true, None));
         assert_eq!(gate.admit("z"), (false, None));
+    }
+
+    #[test]
+    fn asking_again_for_the_waiting_search_does_not_displace_it() {
+        let mut gate = SearchGate::new();
+        gate.admit("a");
+        gate.admit("b");
+        gate.admit("c");
+        assert_eq!(gate.admit("c"), (false, None));
+        assert_eq!(gate.finished(), Some("c"));
     }
 
     #[test]

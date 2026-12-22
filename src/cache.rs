@@ -3,8 +3,8 @@ use ring::digest;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const FOLDER: &str = "cache";
@@ -14,7 +14,6 @@ const ART_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 const HOME_LIMIT_BYTES: u64 = 2 * 1024 * 1024;
 const HOME_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 const HOME_SCHEMA: u32 = 1;
-const PRUNE_EVERY_WRITES: u64 = 200;
 const TOUCH_AFTER: Duration = Duration::from_secs(24 * 3600);
 const STRAY_TEMP_AGE: Duration = Duration::from_secs(3600);
 const TEMP_MARK: &str = ".tmp-";
@@ -31,9 +30,10 @@ pub struct Store {
     home: PathBuf,
     art_limit: u64,
     epoch: AtomicU64,
-    writes: AtomicU64,
+    art_bytes_stored: AtomicU64,
     temp_serial: AtomicU64,
-    pruning: AtomicBool,
+    pruning: Mutex<()>,
+    writing: Mutex<()>,
 }
 
 fn now_seconds() -> u64 {
@@ -59,9 +59,10 @@ impl Store {
             home: folder.join(HOME_FILE),
             art_limit,
             epoch: AtomicU64::new(0),
-            writes: AtomicU64::new(0),
+            art_bytes_stored: AtomicU64::new(0),
             temp_serial: AtomicU64::new(0),
-            pruning: AtomicBool::new(false),
+            pruning: Mutex::default(),
+            writing: Mutex::default(),
         }
     }
 
@@ -89,7 +90,7 @@ impl Store {
         let _ = fs::remove_file(self.art_path(url));
     }
 
-    pub fn write_art(self: &Arc<Self>, epoch: u64, url: &str, bytes: &[u8]) {
+    pub fn write_art(&self, epoch: u64, url: &str, bytes: &[u8]) {
         if bytes.is_empty() || bytes.len() as u64 > self.art_limit / 4 || self.epoch() != epoch {
             return;
         }
@@ -99,8 +100,9 @@ impl Store {
         if self.epoch() != epoch {
             self.forget_art(url);
         }
-        if (self.writes.fetch_add(1, Ordering::SeqCst) + 1).is_multiple_of(PRUNE_EVERY_WRITES) {
-            self.prune_later();
+        let written = bytes.len() as u64;
+        if self.art_bytes_stored.fetch_add(written, Ordering::SeqCst) + written > self.art_limit {
+            self.prune();
         }
     }
 
@@ -116,18 +118,14 @@ impl Store {
     }
 
     pub fn prune_later(self: &Arc<Self>) {
-        if self.pruning.swap(true, Ordering::SeqCst) {
-            return;
-        }
         let store = self.clone();
-        std::thread::spawn(move || {
-            store.prune();
-            store.pruning.store(false, Ordering::SeqCst);
-        });
+        std::thread::spawn(move || store.prune());
     }
 
     fn prune(&self) {
+        let _held = self.pruning.lock().unwrap_or_else(PoisonError::into_inner);
         let Ok(entries) = fs::read_dir(&self.art) else { return };
+        self.art_bytes_stored.store(0, Ordering::SeqCst);
         let now = SystemTime::now();
         let mut files = Vec::new();
         let mut total = 0u64;
@@ -143,29 +141,29 @@ impl Store {
             total += meta.len();
             files.push((modified, meta.len(), entry.path()));
         }
-        if total <= self.art_limit {
-            return;
-        }
-        files.sort();
-        for (_, size, path) in files {
-            if total <= self.art_limit * 3 / 4 {
-                break;
+        if total > self.art_limit {
+            files.sort();
+            for (_, size, path) in files {
+                if total <= self.art_limit * 3 / 4 {
+                    break;
+                }
+                if fs::remove_file(path).is_ok() {
+                    total -= size;
+                }
             }
-            if fs::remove_file(path).is_ok() {
-                total -= size;
-            }
         }
+        self.art_bytes_stored.fetch_add(total, Ordering::SeqCst);
     }
 
-    pub fn clear(&self) {
+    pub fn invalidate(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn wipe(&self) {
+        let _held = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = fs::remove_dir_all(&self.art);
         let _ = fs::remove_file(&self.home);
-    }
-
-    pub fn clear_later(self: &Arc<Self>) {
-        let store = self.clone();
-        std::thread::spawn(move || store.clear());
+        self.art_bytes_stored.store(0, Ordering::SeqCst);
     }
 
     pub fn read_home(&self) -> Option<Vec<Section>> {
@@ -183,6 +181,7 @@ impl Store {
     }
 
     pub fn write_home(&self, epoch: u64, sections: Vec<Section>) {
+        let _held = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         if sections.is_empty() || self.epoch() != epoch {
             return;
         }
@@ -296,9 +295,35 @@ mod tests {
 
         store.prune();
 
-        assert!(store.art_bytes() <= 3000);
+        assert!(store.art_bytes() <= 4000);
         assert!(store.read_art("u5").is_some());
         assert!(store.read_art("u0").is_none());
+    }
+
+    #[test]
+    fn writing_past_the_quota_prunes_without_waiting_for_a_restart() {
+        let store = store("cap", 4000);
+        for index in 0..12 {
+            store.write_art(store.epoch(), &format!("u{index}"), &[1u8; 900]);
+            assert!(store.art_bytes() <= 4000);
+        }
+    }
+
+    #[test]
+    fn a_home_write_waiting_for_the_disk_gives_up_once_the_account_is_left() {
+        let store = store("late-home", ART_LIMIT_BYTES);
+        let epoch = store.epoch();
+        let held = store.writing.lock().unwrap();
+        let writer = {
+            let store = store.clone();
+            std::thread::spawn(move || store.write_home(epoch, vec![section("Late")]))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        store.invalidate();
+        drop(held);
+        writer.join().unwrap();
+
+        assert!(store.read_home().is_none());
     }
 
     #[test]
@@ -314,7 +339,8 @@ mod tests {
         assert!(store.read_art("x").is_none());
         assert!(store.read_home().is_none());
         store.prune();
-        store.clear();
+        store.invalidate();
+        store.wipe();
         let _ = fs::remove_file(&blocker);
     }
 
@@ -351,7 +377,8 @@ mod tests {
         store.write_art(before, "x", b"data");
         store.write_home(before, vec![section("Quick picks")]);
 
-        store.clear();
+        store.invalidate();
+        store.wipe();
         store.write_art(before, "y", b"late");
         store.write_home(before, vec![section("Late")]);
 

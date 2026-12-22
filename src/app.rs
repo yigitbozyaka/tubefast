@@ -372,10 +372,10 @@ enum Event {
     KeptFailed(String),
     SignedIn(Result<(Account, String), String>),
     AccountRestored(String, Result<Account, String>),
-    Library(u64, LibraryParts),
-    Accounts(u64, Vec<Account>),
-    Liked(u64, Vec<Item>),
-    LikeRejected(Item, String),
+    Library(Ticket, LibraryParts),
+    Accounts(Ticket, Vec<Account>),
+    Liked(Ticket, Vec<Item>),
+    LikeRejected(u64, Item, String),
     Cover(String, Option<String>),
     Release(String),
     Updated(Result<PathBuf, String>),
@@ -405,6 +405,7 @@ pub struct App {
     autoplay: Option<String>,
     home_parts: Vec<(usize, Vec<Section>)>,
     home_cached: Option<Vec<Section>>,
+    public_home_epoch: Option<u64>,
     disk: Option<Arc<Store>>,
     ledger: Ledger<Route>,
     searches: SearchGate<Route>,
@@ -560,6 +561,7 @@ impl App {
             autoplay: query.clone().filter(|_| autoplay),
             home_parts: Vec::new(),
             home_cached: None,
+            public_home_epoch: None,
             disk,
             ledger: Ledger::new(),
             searches: SearchGate::new(),
@@ -808,12 +810,12 @@ impl App {
         }
     }
 
-    fn load_library(&self) {
+    fn load_library(&mut self) {
         if self.yt.signed_in() {
-            let session = self.ledger.session();
-            self.background(move |yt| yt.library().ok().map(|parts| Event::Library(session, parts)));
-            self.background(move |yt| yt.liked().ok().map(|items| Event::Liked(session, items)));
-            self.background(move |yt| yt.accounts().ok().map(|accounts| Event::Accounts(session, accounts)));
+            let batch = self.ledger.begin(Route::Library);
+            self.background(move |yt| yt.library().ok().map(|parts| Event::Library(batch, parts)));
+            self.background(move |yt| yt.liked().ok().map(|items| Event::Liked(batch, items)));
+            self.background(move |yt| yt.accounts().ok().map(|accounts| Event::Accounts(batch, accounts)));
         }
     }
 
@@ -873,14 +875,26 @@ impl App {
     }
 
     fn leave_session(&mut self) {
-        if let Some(disk) = &self.disk {
-            disk.clear_later();
+        if let Some(disk) = self.disk.clone() {
+            disk.invalidate();
+            self.saver.submit(move || disk.wipe());
         }
         self.yt.set_session(None);
         self.yt.act_as("");
         self.accounts.clear();
         self.saved.leave_account();
         self.refresh();
+    }
+
+    fn rebuild_home(&mut self) {
+        if self.yt.signed_in() {
+            return;
+        }
+        self.pages.remove(&Route::Home);
+        self.ledger.forget(&Route::Home);
+        if *self.route() == Route::Home {
+            self.ensure(&Route::Home);
+        }
     }
 
     fn home_page(&self, partial: bool) -> Page {
@@ -982,6 +996,11 @@ impl App {
         self.yt.agent.clone()
     }
 
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn art_store(&self) -> Option<Arc<Store>> {
+        self.disk.clone()
+    }
+
     pub fn playing(&self) -> bool {
         self.saved.current.is_some() && !self.player.paused()
     }
@@ -1050,15 +1069,22 @@ impl App {
         });
     }
 
-    fn write_public_home(&self) {
-        let Some(disk) = self.disk.clone() else { return };
+    fn write_public_home(&mut self) {
+        let (Some(disk), Some(epoch)) = (self.disk.clone(), self.public_home_epoch.take()) else {
+            return;
+        };
+        if self.yt.signed_in() {
+            return;
+        }
         let sections = public_sections(&self.home_parts);
-        let epoch = disk.epoch();
-        std::thread::spawn(move || disk.write_home(epoch, sections));
+        self.saver.submit(move || disk.write_home(epoch, sections));
     }
 
     fn start_load(&mut self, route: &Route) {
         let Some(ticket) = self.ledger.current(route) else { return };
+        if *route == Route::Home {
+            self.public_home_epoch = self.disk.as_ref().filter(|_| !self.yt.signed_in()).map(|disk| disk.epoch());
+        }
         let mut seeds: Vec<Item> = Vec::new();
         let wanted = if self.yt.signed_in() { 0 } else { HOME_SEEDS };
         for item in self.saved.recent.iter().chain(&self.saved.liked) {
@@ -1211,7 +1237,7 @@ impl App {
                     }
                 }
                 Event::KeptFailed(message) => self.notify(message),
-                Event::Library(session, _) if !self.ledger.in_session(session) => {}
+                Event::Library(batch, _) if !self.ledger.is_current(&Route::Library, batch) => {}
                 Event::Library(_, parts) => {
                     for (source, items) in &parts {
                         if items.is_some() && !self.library_loaded.contains(source) {
@@ -1224,17 +1250,17 @@ impl App {
                         .reconcile(&self.saved.pinned, &self.library, &self.library_loaded);
                     self.rebuild_catalog();
                 }
-                Event::Accounts(session, accounts) if self.yt.signed_in() && self.ledger.in_session(session) => {
+                Event::Accounts(batch, accounts) if self.yt.signed_in() && self.ledger.is_current(&Route::Library, batch) => {
                     self.accounts = accounts;
                 }
                 Event::Accounts(..) => {}
-                Event::Liked(session, items) if self.yt.signed_in() && self.ledger.in_session(session) => {
+                Event::Liked(batch, items) if self.yt.signed_in() && self.ledger.is_current(&Route::Library, batch) => {
                     let shown = std::mem::replace(&mut self.saved.liked, items);
                     self.saved.signed_out_liked.get_or_insert(shown);
                 }
                 Event::Liked(..) => {}
-                Event::LikeRejected(item, message) => {
-                    if self.yt.signed_in() {
+                Event::LikeRejected(session, item, message) => {
+                    if self.yt.signed_in() && self.ledger.in_session(session) {
                         toggle(&mut self.saved.liked, item);
                     }
                     self.notify(message);
@@ -1367,7 +1393,7 @@ impl App {
                     Some(sections) => Self::home_page_of(sections, false),
                     None => self.home_page(false),
                 };
-                if result.is_ok() && !self.yt.signed_in() {
+                if result.is_ok() {
                     self.write_public_home();
                 }
                 let load = match result {
@@ -1628,9 +1654,10 @@ impl App {
                 let liked = !self.saved.liked.iter().any(|known| known.key() == item.key());
                 toggle(&mut self.saved.liked, item.clone());
                 if self.yt.signed_in() && item.is_song() {
+                    let session = self.ledger.session();
                     self.background(move |yt| {
                         let problem = yt.rate(&item.video_id, liked).err()?;
-                        Some(Event::LikeRejected(item, format!("Like not saved. {problem}")))
+                        Some(Event::LikeRejected(session, item, format!("Like not saved. {problem}")))
                     });
                 }
             }
@@ -1945,10 +1972,12 @@ impl App {
             Action::ClearHistory => {
                 let undo = Action::RestoreHistory(std::mem::take(&mut self.saved.recent));
                 self.offer("History cleared", Some(("Undo", undo)), NOTICE_TIME);
+                self.rebuild_home();
             }
             Action::RestoreHistory(recent) => {
                 self.saved.recent = recent;
                 self.notice = None;
+                self.rebuild_home();
             }
             Action::ShowOnDiscord(shown) => {
                 self.saved.discord = shown;
@@ -2024,6 +2053,7 @@ impl App {
 
     pub fn finish_unseen(&mut self) {
         self.keep_state();
+        self.saver.finish();
         if let Some(program) = &self.restart {
             update::restart(program, &crate::profile_arguments());
         }
@@ -2164,7 +2194,11 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.saver.finish();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let used_again = self.parking;
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        let used_again = false;
+        self.saver.settle(used_again);
         tray::release_activation();
         #[cfg(all(unix, not(target_os = "macos")))]
         if self.parking {
@@ -2278,9 +2312,278 @@ fn settle_section(page: &mut Page, at: usize, target: &Target, items: Vec<Item>)
 }
 
 #[cfg(test)]
+impl App {
+    fn offline(saved: Saved, disk: Option<Arc<Store>>) -> Self {
+        let mut client = Client::new(String::new());
+        client.agent = ureq::AgentBuilder::new()
+            .resolver(|_: &str| -> std::io::Result<Vec<std::net::SocketAddr>> {
+                loop {
+                    std::thread::park();
+                }
+            })
+            .build();
+        let yt = Arc::new(client);
+        let (signals, _) = mpsc::channel();
+        let player = Player::new(yt.clone(), || {});
+        let status = player.status();
+        let playback = Arc::new(Mutex::new(Playback::new(player, yt.clone(), signals, &saved)));
+        let (sender, events) = mpsc::channel();
+        let ctx = egui::Context::default();
+        Self {
+            #[cfg(feature = "capture")]
+            capture: None,
+            #[cfg(feature = "capture")]
+            first_update_seen: false,
+            #[cfg(feature = "capture")]
+            first_update_ended: false,
+            #[cfg(feature = "capture")]
+            home_phase_seen: false,
+            title_bar: ui::TitleBar::new(&eframe::CreationContext::_new_kittest(ctx.clone())),
+            ctx,
+            yt,
+            events,
+            sender,
+            autoplay: None,
+            home_parts: Vec::new(),
+            home_cached: None,
+            public_home_epoch: None,
+            disk,
+            ledger: Ledger::new(),
+            searches: SearchGate::new(),
+            stale_results: None,
+            saver: auth::Saver::new(),
+            geometry: None,
+            cancel_sign_in: Arc::default(),
+            restoring_account: false,
+            cover_queue: Vec::new(),
+            cover_tried: HashSet::new(),
+            fetching_all: HashSet::new(),
+            cover_lookups: 0,
+            media: None,
+            discord: None,
+            hotkeys: None,
+            tray: None,
+            window: 0,
+            fitted: None,
+            native_pixels: None,
+            zoom_pending: None,
+            zoom_immediate: true,
+            sized_for_zoom: 1.0,
+            monitor_fit: None,
+            replaced: None,
+            growing: None,
+            playback,
+            synced: 0,
+            sleep: Sleep::Off,
+            sign_in: None,
+            folder_editor: None,
+            tag_editor: None,
+            sidebar_filter: String::new(),
+            sidebar_search_open: false,
+            sidebar_search_focus: false,
+            sidebar_kind: None,
+            library_tab: LibraryTab::All,
+            library_filter: String::new(),
+            library_tag: None,
+            library_folder: None,
+            catalog: Arc::new(Catalog::with_cache(&[], &[], &[])),
+            library_loaded: Vec::new(),
+            library: Vec::new(),
+            accounts: Vec::new(),
+            player: status,
+            art: Art::idle(),
+            history: vec![Route::Home],
+            at: 0,
+            pages: HashMap::new(),
+            query: String::new(),
+            typed: None,
+            focus_search: false,
+            expanded: false,
+            lyrics: None,
+            translation: None,
+            translation_key: String::new(),
+            translation_draft: String::new(),
+            translations: HashMap::new(),
+            saved,
+            notice: None,
+            update: None,
+            updating: false,
+            beta_supported: false,
+            discord_linked: None,
+            hotkey_taken: Vec::new(),
+            recording: None,
+            overlay_open: false,
+            overlay_origin: None,
+            overlay_snapping: false,
+            queue_forced: false,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            layer_overlay: std::cell::OnceCell::new(),
+            notes: Vec::new(),
+            restart: None,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            parking: false,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            fresh_window: false,
+        }
+    }
+
+    fn deliver(&mut self, event: Event) {
+        let _ = self.sender.send(event);
+        let playback = self.playback.clone();
+        self.drain(&mut playback.lock().unwrap());
+    }
+
+    fn act(&mut self, action: Action) {
+        let playback = self.playback.clone();
+        self.apply(action, &mut playback.lock().unwrap());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ytm::Layout;
+
+    const SIGNED_IN_COOKIE: &str = "SAPISID=test";
+
+    fn store(name: &str) -> Arc<Store> {
+        let folder = std::env::temp_dir().join(format!("tubefast-app-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        Store::in_folder_for_tests(&folder)
+    }
+
+    fn named(title: &str) -> Item {
+        Item {
+            title: title.into(),
+            video_id: title.into(),
+            subtitle: title.into(),
+            ..Item::default()
+        }
+    }
+
+    fn shelf(title: &str) -> Section {
+        Section {
+            title: title.into(),
+            layout: Layout::Compact,
+            items: vec![named("song")],
+            all: None,
+            brief: None,
+        }
+    }
+
+    fn home_titles(app: &App) -> Vec<String> {
+        match app.pages.get(&Route::Home) {
+            Some(Load::Ready(page)) => page.sections.iter().map(|section| section.title.clone()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn finish_home(app: &mut App, title: &str) {
+        let ticket = app.ledger.current(&Route::Home).unwrap();
+        app.deliver(Event::Part(ticket, FIRST_PUBLIC_ORDER, vec![shelf(title)]));
+        app.deliver(Event::Page(Route::Home, ticket, Ok(Box::default())));
+        app.saver.drain();
+    }
+
+    #[test]
+    fn reloading_a_search_that_waits_its_turn_still_loads_it() {
+        let mut app = App::offline(Saved::default(), None);
+        let [first, second, third] = ["a", "b", "c"].map(|query| Route::Search(query.into()));
+        for route in [&first, &second, &third] {
+            app.go(route.clone());
+        }
+        app.act(Action::Reload);
+
+        let ticket = app.ledger.current(&first).unwrap();
+        app.deliver(Event::Page(first, ticket, Ok(Box::default())));
+
+        assert!(matches!(app.pages.get(&third), Some(Load::Loading)));
+        assert!(app.ledger.current(&third).is_some());
+    }
+
+    #[test]
+    fn clearing_history_drops_what_was_built_from_it_and_undo_brings_it_back() {
+        let saved = Saved {
+            recent: vec![named("Seed")],
+            ..Saved::default()
+        };
+        let mut app = App::offline(saved, None);
+        app.ensure(&Route::Home);
+        let old = app.ledger.current(&Route::Home).unwrap();
+        app.deliver(Event::Part(old, 0, vec![shelf("More like Seed")]));
+        assert_eq!(home_titles(&app), ["More like Seed"]);
+
+        app.act(Action::ClearHistory);
+        app.deliver(Event::Part(old, 0, vec![shelf("More like Seed")]));
+
+        assert!(home_titles(&app).is_empty());
+        assert_ne!(app.ledger.current(&Route::Home), Some(old));
+        assert!(matches!(app.pages.get(&Route::Home), Some(Load::Loading)));
+
+        let cleared = app.ledger.current(&Route::Home).unwrap();
+        app.act(Action::RestoreHistory(vec![named("Seed")]));
+
+        assert_eq!(app.saved.recent.len(), 1);
+        assert_ne!(app.ledger.current(&Route::Home), Some(cleared));
+    }
+
+    #[test]
+    fn a_home_asked_for_while_signed_in_never_reaches_the_disk() {
+        let disk = store("expired-home");
+        let mut app = App::offline(Saved::default(), Some(disk.clone()));
+        app.yt.set_session(Some(SIGNED_IN_COOKIE.into()));
+        app.ensure(&Route::Home);
+        app.yt.set_session(None);
+
+        finish_home(&mut app, "Your mixes");
+
+        assert!(disk.read_home().is_none());
+    }
+
+    #[test]
+    fn a_home_asked_for_while_signed_out_is_kept_on_disk() {
+        let disk = store("public-home");
+        let mut app = App::offline(Saved::default(), Some(disk.clone()));
+        app.ensure(&Route::Home);
+
+        finish_home(&mut app, "Quick picks");
+
+        assert_eq!(disk.read_home().unwrap()[0].title, "Quick picks");
+    }
+
+    #[test]
+    fn an_older_library_reload_never_overwrites_a_newer_one() {
+        let mut app = App::offline(Saved::default(), None);
+        app.yt.set_session(Some(SIGNED_IN_COOKIE.into()));
+        app.load_library();
+        let older = app.ledger.current(&Route::Library).unwrap();
+        app.load_library();
+        let newer = app.ledger.current(&Route::Library).unwrap();
+
+        app.deliver(Event::Liked(newer, vec![named("new")]));
+        app.deliver(Event::Liked(older, vec![named("old")]));
+
+        assert_eq!(app.saved.liked[0].title, "new");
+    }
+
+    #[test]
+    fn a_like_rejected_for_the_previous_account_leaves_the_next_one_alone() {
+        let mut app = App::offline(Saved::default(), None);
+        app.yt.set_session(Some(SIGNED_IN_COOKIE.into()));
+        let first_account = app.ledger.session();
+        app.act(Action::SwitchAccount(Account {
+            name: "second".into(),
+            photo: String::new(),
+            page: "2".into(),
+        }));
+
+        app.deliver(Event::LikeRejected(first_account, named("song"), "Like not saved.".into()));
+
+        assert!(app.saved.liked.is_empty());
+        let current = app.ledger.session();
+        app.deliver(Event::LikeRejected(current, named("song"), "Like not saved.".into()));
+        assert_eq!(app.saved.liked.len(), 1);
+    }
 
     #[test]
     fn only_public_home_sections_are_kept_for_the_disk() {
