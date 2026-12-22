@@ -286,20 +286,54 @@ fn load(disk: Option<&Arc<Store>>, download: &dyn Fn(&str) -> Option<Vec<u8>>, u
     let square = decoded.crop_imm((decoded.width() - side) / 2, (decoded.height() - side) / 2, side, side);
     let fitted = if side > px { square.thumbnail_exact(px, px) } else { square };
     let rgba = fitted.to_rgba8();
-    let mut sum = [0u64; 3];
-    let mut count = 0u64;
-    for pixel in rgba.pixels().step_by(5) {
-        for channel in 0..3 {
-            sum[channel] += pixel[channel] as u64;
-        }
-        count += 1;
-    }
-    let mean = sum.map(|total| (total / count.max(1)) as u8);
+    let tint = dominant_vivid(&rgba);
     let size = [rgba.width() as usize, rgba.height() as usize];
-    Some((
-        ColorImage::from_rgba_unmultiplied(size, &rgba),
-        Color32::from_rgb(mean[0], mean[1], mean[2]),
-    ))
+    Some((ColorImage::from_rgba_unmultiplied(size, &rgba), tint))
+}
+
+const HUE_BINS: usize = 24;
+const NEUTRAL_TINT: Color32 = Color32::from_rgb(20, 21, 24);
+const MIN_VIVID_SHARE: f32 = 0.012;
+
+fn dominant_vivid(image: &image::RgbaImage) -> Color32 {
+    let mut weight = [0f32; HUE_BINS];
+    let mut sum = [[0f32; 3]; HUE_BINS];
+    let step = (image.width() * image.height() / 4096).max(1) as usize;
+    let mut count = 0f32;
+    for pixel in image.pixels().step_by(step) {
+        count += 1.0;
+        if pixel[3] < 128 {
+            continue;
+        }
+        let rgb = [pixel[0] as f32 / 255.0, pixel[1] as f32 / 255.0, pixel[2] as f32 / 255.0];
+        let high = rgb[0].max(rgb[1]).max(rgb[2]);
+        let low = rgb[0].min(rgb[1]).min(rgb[2]);
+        let spread = high - low;
+        let saturation = if high > 0.0 { spread / high } else { 0.0 };
+        if high < 0.2 || saturation < 0.25 || (high > 0.9 && saturation < 0.35) {
+            continue;
+        }
+        let hue = if high == rgb[0] {
+            ((rgb[1] - rgb[2]) / spread).rem_euclid(6.0)
+        } else if high == rgb[1] {
+            (rgb[2] - rgb[0]) / spread + 2.0
+        } else {
+            (rgb[0] - rgb[1]) / spread + 4.0
+        };
+        let bin = ((hue / 6.0 * HUE_BINS as f32) as usize).min(HUE_BINS - 1);
+        let strength = saturation * saturation * high;
+        weight[bin] += strength;
+        for channel in 0..3 {
+            sum[bin][channel] += rgb[channel] * strength;
+        }
+    }
+    let score = |bin: usize| weight[bin] + 0.5 * (weight[(bin + 1) % HUE_BINS] + weight[(bin + HUE_BINS - 1) % HUE_BINS]);
+    let best = (0..HUE_BINS).max_by(|a, b| score(*a).total_cmp(&score(*b))).unwrap_or(0);
+    if weight[best] / count.max(1.0) < MIN_VIVID_SHARE {
+        return NEUTRAL_TINT;
+    }
+    let channel = |index: usize| (sum[best][index] / weight[best] * 255.0).round() as u8;
+    Color32::from_rgb(channel(0), channel(1), channel(2))
 }
 
 #[cfg(test)]
@@ -334,6 +368,35 @@ mod tests {
 
         assert_eq!(cache.slots.len(), MAX_FAILED);
         assert!(!cache.slots.contains_key(&("expired".to_owned(), 64)));
+    }
+
+    fn image_of(pixels: &[([u8; 3], usize)]) -> image::RgbaImage {
+        let all: Vec<[u8; 3]> = pixels.iter().flat_map(|(color, count)| std::iter::repeat_n(*color, *count)).collect();
+        image::RgbaImage::from_fn(all.len() as u32, 1, |x, _| {
+            let color = all[x as usize];
+            image::Rgba([color[0], color[1], color[2], 255])
+        })
+    }
+
+    #[test]
+    fn black_cover_with_gold_accent_gives_gold() {
+        let tint = dominant_vivid(&image_of(&[([5, 5, 6], 800), ([230, 170, 40], 120), ([180, 190, 200], 80)]));
+
+        assert!(tint.r() > 200 && tint.g() > 140 && tint.b() < 80);
+    }
+
+    #[test]
+    fn covers_without_vivid_colour_give_a_dark_neutral() {
+        for pixels in [[([4, 4, 4], 900)], [([245, 245, 245], 900)], [([128, 128, 128], 900)]] {
+            assert_eq!(dominant_vivid(&image_of(&pixels)), NEUTRAL_TINT);
+        }
+    }
+
+    #[test]
+    fn saturated_cover_keeps_its_hue() {
+        let tint = dominant_vivid(&image_of(&[([20, 60, 230], 500), ([250, 250, 250], 400)]));
+
+        assert!(tint.b() > 200 && tint.r() < 60);
     }
 
     fn png() -> Vec<u8> {

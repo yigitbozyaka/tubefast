@@ -82,6 +82,7 @@ const QUEUE_ART: f32 = 76.0;
 const STICKY_HEIGHT: f32 = 60.0;
 const STAGE_ART: f32 = 512.0;
 const STAGE_LUMINANCE: f32 = 0.14;
+const WASH_LUMINANCE: f32 = 0.05;
 const STAGE_BLUR: u8 = 84;
 const PAGE_FADE: f64 = 0.12;
 const SETTINGS_WIDTH: f32 = 640.0;
@@ -1851,13 +1852,21 @@ fn page(ui: &mut Ui, cx: &mut Cx, load: Option<&Load>, pinned: &[Item], sidebar:
     }
 }
 
-fn mood(ui: &Ui, name: &str, tint: Option<Color32>, floor: Color32, brightness: f32) -> Color32 {
+fn mood_target(tint: Option<Color32>, floor: Color32, brightness: f32) -> Color32 {
     let target = tint.map_or(floor, |tint| {
         let mut color = Hsva::from(tint);
+        if color.s < 0.2 {
+            return floor.lerp_to_gamma(tint, 0.6);
+        }
         color.s = (color.s * 1.5).min(0.8);
         color.v = brightness;
         floor.lerp_to_gamma(Color32::from(color), 0.8)
     });
+    dimmed(target, WASH_LUMINANCE)
+}
+
+fn mood(ui: &Ui, name: &str, tint: Option<Color32>, floor: Color32, brightness: f32) -> Color32 {
+    let target = mood_target(tint, floor, brightness);
     let channel = |index: usize, value: u8| ui.ctx().animate_value_with_time(Id::new((name, index)), value as f32, 0.6) as u8;
     Color32::from_rgb(channel(0, target.r()), channel(1, target.g()), channel(2, target.b()))
 }
@@ -5839,7 +5848,7 @@ fn player_bar(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Scrub {
     let tint = cover
         .and_then(|cover| app.art.get(ui.ctx(), cover, BAR_ART))
         .map(|picture| picture.tint);
-    wash(ui.painter(), bar, PANEL, mood(ui, "bar-glow", tint, PANEL, 0.16));
+    wash(ui.painter(), bar, mood(ui, "bar-glow", tint, PANEL, 0.16), PANEL);
     let backdrop = ui.interact(bar, Id::new("bar-backdrop"), Sense::click());
     if backdrop.clicked() && item.is_some() {
         out.push(Action::Expand(!app.expanded));
@@ -6387,6 +6396,34 @@ mod tests {
         assert!(contrast(TEXT, tint) > 4.5);
         assert!(tint.g() > tint.r() && tint.r() > tint.b());
         assert_eq!(dimmed(PANEL, STAGE_LUMINANCE), PANEL);
+    }
+
+    #[test]
+    fn every_wash_keeps_text_and_accent_readable() {
+        let contrast = |ink: Color32, paper: Color32| (luminance(ink) + 0.05) / (luminance(paper) + 0.05);
+        let over = |ink: Color32, paper: Color32| {
+            let alpha = ink.a() as f32 / 255.0;
+            let mix = |front: u8, back: u8| (front as f32 / alpha.max(0.01) * alpha + back as f32 * (1.0 - alpha)).round().min(255.0) as u8;
+            Color32::from_rgb(mix(ink.r(), paper.r()), mix(ink.g(), paper.g()), mix(ink.b(), paper.b()))
+        };
+        let tints = [
+            None,
+            Some(rgb(0xFFFFFF)),
+            Some(rgb(0xFFF200)),
+            Some(rgb(0x00FFFF)),
+            Some(rgb(0xFF00FF)),
+            Some(rgb(0x2040FF)),
+            Some(rgb(0xE6AA28)),
+            Some(rgb(0x141518)),
+        ];
+        for tint in tints {
+            for (floor, brightness) in [(BASE, 0.36), (PANEL, 0.3), (PANEL, 0.46), (PANEL, 0.16)] {
+                let paper = mood_target(tint, floor, brightness);
+                assert!(contrast(TEXT, paper) >= 7.0, "{tint:?} text");
+                assert!(contrast(over(MUTED, paper), paper) >= 4.5, "{tint:?} muted");
+                assert!(contrast(ACCENT, paper) >= 3.0, "{tint:?} accent");
+            }
+        }
     }
 
     #[test]
