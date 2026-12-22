@@ -11,6 +11,7 @@ use crate::library::{
 };
 #[cfg(all(unix, not(target_os = "macos")))]
 use crate::overlay_wayland;
+use crate::playback::{Sleep, SleepChoice};
 use crate::scale;
 use crate::translate;
 use crate::ytm::{Item, Layout, Section};
@@ -79,6 +80,8 @@ const COMPACT_ROWS: usize = 3;
 const PAGE_MARGIN: i8 = 32;
 const HOVER_TIME: f32 = 0.1;
 const MENU_WIDTH: f32 = 248.0;
+const SLEEP_MINUTES: [u64; 4] = [15, 30, 45, 60];
+const BAR_CENTER_CLEARANCE: f32 = 132.0;
 const QUEUE_ROW: f32 = 52.0;
 const QUEUE_ART: f32 = 76.0;
 const STICKY_HEIGHT: f32 = 60.0;
@@ -2648,9 +2651,6 @@ fn hotkey_section(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
     label(ui, at, Align2::LEFT_CENTER, text, sans(12.0), FAINT, card.width());
 }
 
-fn window_section(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
-    let card = section(ui, "Window", 2.0 * CARD_PAD + 2.0 * SETTING_ROW, |ui| {
-        let size = vec2(ui.available_width(), SETTING_ROW);
 fn audio_section(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
     let card = section(ui, "Audio", 2.0 * CARD_PAD + SETTING_ROW, |ui| {
         let size = vec2(ui.available_width(), SETTING_ROW);
@@ -2663,6 +2663,9 @@ fn audio_section(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
     label(ui, at, Align2::LEFT_CENTER, text, sans(12.0), FAINT, card.width());
 }
 
+fn window_section(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
+    let card = section(ui, "Window", 2.0 * CARD_PAD + 2.0 * SETTING_ROW, |ui| {
+        let size = vec2(ui.available_width(), SETTING_ROW);
         if switch_row(ui, size, icon::APP_WINDOW, "Minimize to tray on close", app.saved.hide_on_close) {
             out.push(Action::HideOnClose(!app.saved.hide_on_close));
         }
@@ -4038,10 +4041,10 @@ fn settings(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
     let (title, _) = ui.allocate_exact_size(vec2(full, 76.0), Sense::hover());
     let at = pos2(title.left() + (full - width) / 2.0, title.bottom() - 12.0);
     label(ui, at, Align2::LEFT_BOTTOM, "Settings", display(40.0), TEXT, width);
+    audio_section(ui, app, out);
     discord_section(ui, app, out);
     translation_section(ui, app, out);
     hotkey_section(ui, app, out);
-    audio_section(ui, app, out);
     window_section(ui, app, out);
     overlay_section(ui, app, out);
     updates_section(ui, app, out);
@@ -6480,12 +6483,67 @@ fn player_bar(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Scrub {
         out.push(Action::ShowLyrics(true));
         out.push(Action::Expand(!singing));
     }
-    right -= 34.0;
+    right = sleep_button(app, ui, right - 21.0, mid, out) - 13.0;
     if duration > 0 {
         let time = format!("{}  /  {}", clock(position), clock(duration));
-        label(ui, pos2(right, mid), Align2::RIGHT_CENTER, &time, sans(12.5), MUTED, 140.0);
+        let width = ui.painter().layout_no_wrap(time.clone(), sans(12.5), MUTED).size().x;
+        if right - width > center.x + BAR_CENTER_CLEARANCE {
+            label(ui, pos2(right, mid), Align2::RIGHT_CENTER, &time, sans(12.5), MUTED, 140.0);
+        }
     }
     scrub
+}
+
+fn sleep_button(app: &App, ui: &mut Ui, edge: f32, mid: f32, out: &mut Vec<Action>) -> f32 {
+    let minutes = app.sleep.minutes_left(Instant::now());
+    let armed = app.sleep != Sleep::Off;
+    let badge = minutes.map(|minutes| ui.painter().layout_no_wrap(minutes.to_string(), medium(12.5), ACCENT));
+    let width = 34.0 + badge.as_ref().map_or(0.0, |badge| badge.size().x + 2.0);
+    let slot = Rect::from_min_size(pos2(edge - width, mid - 17.0), vec2(width, 34.0));
+    let response = ui.interact(slot, Id::new("bar-sleep"), Sense::click());
+    let hover = hover_of(ui, &response);
+    let squeeze = press(ui, &response);
+    ui.painter().rect_filled(scaled(slot, squeeze), 17.0, veil(0.09 * hover));
+    let tint = if armed { ACCENT } else { MUTED.lerp_to_gamma(TEXT, hover) };
+    let symbol = if armed { icon::MOON_STARS } else { icon::MOON };
+    ui.painter().text(
+        pos2(slot.left() + 17.0, mid),
+        Align2::CENTER_CENTER,
+        symbol,
+        FontId::new(18.0 * squeeze, glyph(18.0).family),
+        tint,
+    );
+    if let Some(badge) = badge {
+        ui.painter()
+            .galley(pos2(slot.left() + 31.0, mid - badge.size().y / 2.0), badge, ACCENT);
+    }
+    describe(&response, "Sleep timer");
+    let response = response.on_hover_text("Sleep timer");
+    egui::Popup::menu(&response).gap(8.0).align(egui::RectAlign::TOP_END).show(|ui| {
+        ui.set_width(MENU_WIDTH);
+        let mut choice = None;
+        for minutes in SLEEP_MINUTES {
+            if menu_row(ui, icon::TIMER, glyph(16.0), MUTED, &format!("{minutes} minutes")).clicked() {
+                choice = Some(SleepChoice::Minutes(minutes));
+            }
+        }
+        let at_end = app.sleep == Sleep::EndOfSong;
+        let symbol = if at_end { icon::CHECK } else { icon::MUSIC_NOTE };
+        if menu_row(ui, symbol, glyph(16.0), if at_end { ACCENT } else { MUTED }, "End of this song").clicked() {
+            choice = Some(SleepChoice::EndOfSong);
+        }
+        if armed {
+            menu_divider(ui);
+            if menu_row(ui, icon::X, glyph(16.0), MUTED, "Turn off").clicked() {
+                choice = Some(SleepChoice::Off);
+            }
+        }
+        if let Some(choice) = choice {
+            out.push(Action::Sleep(choice));
+            ui.close();
+        }
+    });
+    slot.left() - 4.0
 }
 
 fn paint_scrubber(ctx: &egui::Context, scrub: &Scrub) {

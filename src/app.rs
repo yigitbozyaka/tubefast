@@ -8,7 +8,7 @@ use crate::library::{
     usable_sidebar_width,
 };
 use crate::media::Media;
-use crate::playback::{self, Playback, Replaced, Signal};
+use crate::playback::{self, Playback, Replaced, Signal, Sleep, SleepChoice};
 use crate::player::{Player, Speaker, Status};
 use crate::requests::{self, Ledger, SearchGate, Ticket, Typing};
 use crate::translate::{self, Failure};
@@ -427,6 +427,7 @@ pub struct App {
     playback: Arc<Mutex<Playback>>,
     speaker: Speaker,
     synced: u64,
+    pub sleep: Sleep,
     pub sign_in: Option<SignIn>,
     pub folder_editor: Option<FolderEditor>,
     pub tag_editor: Option<TagEditor>,
@@ -566,6 +567,7 @@ impl App {
             playback,
             speaker,
             synced: 0,
+            sleep: Sleep::Off,
             sign_in: None,
             folder_editor: None,
             tag_editor: None,
@@ -1121,6 +1123,7 @@ impl App {
 
     fn sync(&mut self, playback: &mut Playback) {
         self.saved.volume = playback.player.volume();
+        self.sleep = playback.sleep();
         for item in playback.take_started() {
             self.saved.recent.retain(|recent| recent.video_id != item.video_id);
             self.saved.recent.insert(0, item);
@@ -1538,7 +1541,7 @@ impl App {
                 self.play(playback, items, index);
                 self.growing = growing;
             }
-            Action::Jump(index) => playback.play_index(index),
+            Action::Jump(index) => playback.jump(index),
             Action::PlayNext(item) => playback.play_next(item),
             Action::Enqueue(item) => playback.enqueue(item),
             Action::Remove(index) => playback.remove(index),
@@ -1588,14 +1591,14 @@ impl App {
             Action::OverlaySnapped => self.overlay_snapping = false,
             Action::OverlayControls(shown) => self.saved.overlay_controls = shown,
             Action::OverlayNextUp(shown) => self.saved.overlay_next_up = shown,
-            Action::Like(item) => {
-                let liked = !self.saved.liked.iter().any(|known| known.key() == item.key());
-                toggle(&mut self.saved.liked, item.clone());
             Action::EvenVolume(even) => {
                 self.saved.normalize_volume = even;
                 playback.player.set_even_volume(even);
             }
             Action::Sleep(choice) => playback.set_sleep(choice),
+            Action::Like(item) => {
+                let liked = !self.saved.liked.iter().any(|known| known.key() == item.key());
+                toggle(&mut self.saved.liked, item.clone());
                 if self.yt.signed_in() && item.is_song() {
                     self.background(move |yt| {
                         let problem = yt.rate(&item.video_id, liked).err()?;
@@ -2114,6 +2117,9 @@ impl eframe::App for App {
         self.look_up_translation();
         if self.playing() || self.player.loading() {
             ctx.request_repaint_after(PROGRESS_TICK);
+        }
+        if !minimized && let Some(after) = self.sleep.next_label_change(Instant::now()) {
+            ctx.request_repaint_after(after);
         }
         self.publish_presence();
     }

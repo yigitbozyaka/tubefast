@@ -15,3 +15,4 @@
 - Lyrics fade at the edges and the Follow lyrics button sits inside the lyrics panel
 - Fancy letters in artist names show up instead of empty boxes
 - Even volume turns loud songs down so every song plays at a similar level, and it can be switched off in Settings
+- A sleep timer in the player bar pauses the music after 15 to 60 minutes or at the end of the song, fading out softly

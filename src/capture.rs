@@ -1,5 +1,5 @@
 use super::{Action, App, Load, Route, Words};
-use crate::playback::Playback;
+use crate::playback::{Playback, SleepChoice};
 use eframe::egui::{self, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Vec2, ViewportCommand};
 use std::collections::VecDeque;
 use std::io::Write;
@@ -37,6 +37,7 @@ enum Step {
     NowPlaying,
     Lyrics,
     Queue,
+    Sleep(u64),
     Fill(usize),
     Shot(PathBuf),
     Bench { name: String, seconds: f32, scrolling: bool },
@@ -76,6 +77,7 @@ fn parse_line(line: &str) -> Result<Step, String> {
         "nowplaying" => Step::NowPlaying,
         "lyrics" => Step::Lyrics,
         "queue" => Step::Queue,
+        "sleep" => Step::Sleep(number(words.next(), line)? as u64),
         "fill" => Step::Fill(number(words.next(), line)? as usize),
         "shot" if !rest.is_empty() => Step::Shot(PathBuf::from(rest)),
         "bench" => Step::Bench {
@@ -379,6 +381,14 @@ impl Capture {
                 if !app.queue_shown() {
                     app.apply(Action::ToggleQueue, playback);
                 }
+            }
+            Step::Sleep(minutes) => {
+                let choice = if *minutes == 0 {
+                    SleepChoice::Off
+                } else {
+                    SleepChoice::Minutes(*minutes)
+                };
+                app.apply(Action::Sleep(choice), playback);
             }
             Step::Fill(count) => {
                 let songs: Vec<_> = app.saved.queue.iter().cloned().cycle().take(*count).collect();

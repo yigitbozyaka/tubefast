@@ -2,13 +2,59 @@ use crate::app::{Action, Repeat, Saved};
 use crate::player::Player;
 use crate::ytm::{Client, Item};
 use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RESTART_AFTER_MS: u64 = 3000;
 const PLAYED_KEPT: usize = 50;
 const RADIO_MARGIN: usize = 2;
+const SLEEP_FADE: Duration = Duration::from_secs(5);
+const MINUTE: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sleep {
+    Off,
+    After(Instant),
+    EndOfSong,
+    Fading(Instant),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SleepChoice {
+    Minutes(u64),
+    EndOfSong,
+    Off,
+}
+
+impl Sleep {
+    pub fn minutes_left(self, now: Instant) -> Option<u64> {
+        match self {
+            Sleep::After(at) => Some(at.saturating_duration_since(now).as_secs().div_ceil(60).max(1)),
+            Sleep::Fading(_) => Some(1),
+            _ => None,
+        }
+    }
+
+    pub fn next_label_change(self, now: Instant) -> Option<Duration> {
+        match self {
+            Sleep::After(at) => {
+                let left = at.saturating_duration_since(now);
+                let into_minute = Duration::from_secs(left.as_secs() % 60) + Duration::from_nanos(u64::from(left.subsec_nanos()));
+                Some(if into_minute.is_zero() { MINUTE } else { into_minute } + Duration::from_millis(50))
+            }
+            _ => None,
+        }
+    }
+
+    fn due(self) -> Option<Instant> {
+        match self {
+            Sleep::After(at) | Sleep::Fading(at) => Some(at),
+            _ => None,
+        }
+    }
+}
 
 pub enum Signal {
     Changed,
@@ -73,6 +119,7 @@ pub struct Playback {
     backwards: bool,
     unshuffled_at: Option<usize>,
     version: u64,
+    sleep: Sleep,
     yt: Arc<Client>,
     signals: Sender<Signal>,
 }
@@ -81,13 +128,20 @@ pub fn run(playback: Playback, signals: Receiver<Signal>) -> Arc<Mutex<Playback>
     let shared = Arc::new(Mutex::new(playback));
     let worker = shared.clone();
     std::thread::spawn(move || {
-        while let Ok(signal) = signals.recv() {
+        loop {
+            let due = worker.lock().unwrap().sleep.due();
+            let received = match due {
+                Some(at) => signals.recv_timeout(at.saturating_duration_since(Instant::now())),
+                None => signals.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
             let mut playback = worker.lock().unwrap();
-            match signal {
-                Signal::Changed => {}
-                Signal::Pressed(action) => playback.press(*action),
-                Signal::Radio(seed, items) => playback.add_radio(&seed, items),
+            match received {
+                Ok(Signal::Changed) | Err(RecvTimeoutError::Timeout) => {}
+                Ok(Signal::Pressed(action)) => playback.press(*action),
+                Ok(Signal::Radio(seed, items)) => playback.add_radio(&seed, items),
+                Err(RecvTimeoutError::Disconnected) => break,
             }
+            playback.tick_sleep(Instant::now());
             playback.follow_player();
             drop(playback);
             crate::wake::wake();
@@ -98,6 +152,7 @@ pub fn run(playback: Playback, signals: Receiver<Signal>) -> Arc<Mutex<Playback>
 
 impl Playback {
     pub fn new(player: Player, yt: Arc<Client>, signals: Sender<Signal>, saved: &Saved) -> Self {
+        player.set_even_volume(saved.normalize_volume);
         Self {
             player,
             queue: saved.queue.clone(),
@@ -114,9 +169,57 @@ impl Playback {
             backwards: false,
             unshuffled_at: None,
             version: 0,
+            sleep: Sleep::Off,
             yt,
             signals,
         }
+    }
+
+    pub fn sleep(&self) -> Sleep {
+        self.sleep
+    }
+
+    pub fn set_sleep(&mut self, choice: SleepChoice) {
+        self.stop_fade();
+        self.sleep = match choice {
+            SleepChoice::Minutes(minutes) => Sleep::After(Instant::now() + MINUTE * minutes as u32),
+            SleepChoice::EndOfSong => Sleep::EndOfSong,
+            SleepChoice::Off => Sleep::Off,
+        };
+        let _ = self.signals.send(Signal::Changed);
+    }
+
+    fn tick_sleep(&mut self, now: Instant) {
+        match self.sleep {
+            Sleep::After(at) if at <= now => {
+                if self.playing() {
+                    self.player.fade_out(SLEEP_FADE);
+                    self.sleep = Sleep::Fading(now + SLEEP_FADE);
+                } else {
+                    self.sleep = Sleep::Off;
+                }
+            }
+            Sleep::Fading(at) if at <= now => self.finish_sleep(),
+            _ => {}
+        }
+    }
+
+    fn finish_sleep(&mut self) {
+        self.sleep = Sleep::Off;
+        self.player.set_paused(true);
+        self.player.restore_level();
+    }
+
+    fn stop_fade(&mut self) {
+        if matches!(self.sleep, Sleep::Fading(_)) {
+            self.sleep = Sleep::Off;
+            self.player.restore_level();
+        }
+    }
+
+    pub fn jump(&mut self, index: usize) {
+        self.stop_fade();
+        self.play_index(index);
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -152,7 +255,6 @@ impl Playback {
         self.repeat
     }
 
-        player.set_even_volume(saved.normalize_volume);
     pub fn shuffle(&self) -> bool {
         self.shuffle
     }
@@ -206,7 +308,10 @@ impl Playback {
             self.unavailable.clear();
         }
         if self.player.take_ended() {
-            if self.repeat == Repeat::One {
+            if matches!(self.sleep, Sleep::EndOfSong | Sleep::Fading(_)) {
+                self.player.seek(0);
+                self.finish_sleep();
+            } else if self.repeat == Repeat::One {
                 self.player.seek(0);
             } else {
                 self.next(true);
@@ -215,6 +320,9 @@ impl Playback {
     }
 
     pub fn press(&mut self, action: Action) {
+        if !matches!(action, Action::Volume(_)) {
+            self.stop_fade();
+        }
         if matches!(action, Action::Toggle | Action::Next | Action::Previous | Action::Pause(false)) {
             self.unavailable.clear();
         }
@@ -234,6 +342,7 @@ impl Playback {
     }
 
     pub fn play(&mut self, items: Vec<Item>, index: usize) -> Option<Replaced> {
+        self.stop_fade();
         self.unavailable.clear();
         let mut at = selected_song(&items, index);
         let songs: Vec<Item> = items.into_iter().filter(Item::is_song).collect();
@@ -952,5 +1061,94 @@ mod tests {
         assert_eq!(order(&playback.take_started()), "b");
         assert!(playback.commit_track(9).is_none());
         assert!(!playback.player.loading());
+    }
+
+    #[test]
+    fn the_sleep_label_counts_whole_minutes_and_repaints_once_a_minute() {
+        let now = Instant::now();
+        let sleep = Sleep::After(now + Duration::from_secs(150));
+        assert_eq!(sleep.minutes_left(now), Some(3));
+        assert_eq!(Sleep::After(now + Duration::from_secs(60)).minutes_left(now), Some(1));
+        assert_eq!(Sleep::EndOfSong.minutes_left(now), None);
+        let next = sleep.next_label_change(now).unwrap();
+        assert!(next > Duration::from_secs(29) && next < Duration::from_secs(31));
+        assert!(Sleep::Off.next_label_change(now).is_none() && Sleep::EndOfSong.next_label_change(now).is_none());
+        let on_the_minute = Sleep::After(now + Duration::from_secs(120)).next_label_change(now).unwrap();
+        assert!(on_the_minute > Duration::from_secs(59));
+    }
+
+    #[test]
+    fn a_sleep_timer_fades_then_pauses_and_restores_the_level() {
+        let (mut playback, _inbox) = silent_playback(&Saved::default());
+        playback.play(songs("ab"), 0);
+        playback.player.pretend_to_play();
+        playback.set_sleep(SleepChoice::Minutes(1));
+        let at = match playback.sleep() {
+            Sleep::After(at) => at,
+            other => panic!("expected a running timer, got {other:?}"),
+        };
+        playback.tick_sleep(at - Duration::from_secs(1));
+        assert!(matches!(playback.sleep(), Sleep::After(_)));
+        playback.tick_sleep(at);
+        let Sleep::Fading(until) = playback.sleep() else {
+            panic!("the fade should have started")
+        };
+        assert!(playback.player.fading());
+        playback.tick_sleep(until);
+        assert_eq!(playback.sleep(), Sleep::Off);
+        assert!(playback.player.paused() && !playback.player.fading());
+        assert_eq!(playing(&playback), "a");
+    }
+
+    #[test]
+    fn touching_the_player_during_the_fade_cancels_the_timer() {
+        let (mut playback, _inbox) = silent_playback(&Saved::default());
+        playback.play(songs("ab"), 0);
+        playback.player.pretend_to_play();
+        playback.set_sleep(SleepChoice::Minutes(1));
+        let Sleep::After(at) = playback.sleep() else {
+            panic!("expected a running timer")
+        };
+        playback.tick_sleep(at);
+        assert!(playback.player.fading());
+        playback.press(Action::Next);
+        assert_eq!(playback.sleep(), Sleep::Off);
+        assert!(!playback.player.fading());
+        assert_eq!(playing(&playback), "b");
+    }
+
+    #[test]
+    fn the_end_of_the_song_stops_before_repeat_and_the_queue_move_on() {
+        let saved = Saved {
+            queue: songs("ab"),
+            current: Some(0),
+            repeat: Repeat::One,
+            ..Saved::default()
+        };
+        let (mut playback, _inbox) = silent_playback(&saved);
+        playback.play_index(0);
+        playback.set_sleep(SleepChoice::EndOfSong);
+        playback.player.end_at(90_000);
+        playback.follow_player();
+        assert_eq!(playback.sleep(), Sleep::Off);
+        assert!(playback.player.paused());
+        assert_eq!(playing(&playback), "a");
+        playback.play_index(0);
+        playback.player.end_at(90_000);
+        playback.follow_player();
+        assert_eq!(playing(&playback), "a");
+    }
+
+    #[test]
+    fn a_timer_that_fires_while_paused_just_clears() {
+        let (mut playback, _inbox) = silent_playback(&Saved::default());
+        playback.play(songs("a"), 0);
+        playback.player.set_paused(true);
+        playback.set_sleep(SleepChoice::Minutes(1));
+        let Sleep::After(at) = playback.sleep() else {
+            panic!("expected a running timer")
+        };
+        playback.tick_sleep(at);
+        assert_eq!(playback.sleep(), Sleep::Off);
     }
 }
