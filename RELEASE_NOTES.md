@@ -5,3 +5,9 @@
 - Search answers in about 200 ms after you stop typing, Enter searches at once, and the previous results stay on screen, dimmed, while new ones load
 - Late answers from before a refresh, sign-out or account switch can no longer show up on the wrong page
 - Covers and the signed-out home page are remembered on disk, so the second start shows them at once
+- The page colour now follows the most vivid colour of the cover, so dark covers no longer turn everything grey
+- The empty queue panel stays out of the way, and in a narrow window a search or a click on a page brings it back in front
+- Home has bigger headings, roomier rows and a continue card when there is a single pick
+- Lyrics are larger and easier to read, and scrolling them by hand shows a Follow lyrics button
+- Cards, rows and buttons press in slightly when clicked, and long queues scroll more smoothly
+- Shortcut hints show the key of your system, and Cmd or Ctrl K selects the search text

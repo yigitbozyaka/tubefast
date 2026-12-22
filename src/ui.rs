@@ -84,7 +84,14 @@ const STICKY_HEIGHT: f32 = 60.0;
 const STAGE_ART: f32 = 512.0;
 const STAGE_LUMINANCE: f32 = 0.14;
 const WASH_LUMINANCE: f32 = 0.05;
-const STAGE_BLUR: u8 = 84;
+const TOPBAR_FADE: f32 = 26.0;
+const PRESS_SCALE: f32 = 0.96;
+const PRESS_IN: f32 = 0.07;
+const PRESS_OUT: f32 = 0.12;
+const LYRIC_SIZE: f32 = 22.0;
+const LYRIC_DIM: f32 = 0.5;
+const STAGE_BLUR: u8 = 120;
+const STAGE_BLUR_COLOURLESS: u8 = 60;
 const PAGE_FADE: f64 = 0.12;
 const SETTINGS_WIDTH: f32 = 640.0;
 const SETTING_ROW: f32 = 48.0;
@@ -1109,6 +1116,17 @@ fn hover_of(ui: &Ui, response: &Response) -> f32 {
         .animate_bool_with_time(response.id, response.hovered() || response.has_focus(), HOVER_TIME)
 }
 
+fn press(ui: &Ui, response: &Response) -> f32 {
+    let down = response.is_pointer_button_down_on();
+    let time = if down { PRESS_IN } else { PRESS_OUT };
+    ui.ctx()
+        .animate_value_with_time(response.id.with("press"), if down { PRESS_SCALE } else { 1.0 }, time)
+}
+
+fn scaled(rect: Rect, scale: f32) -> Rect {
+    Rect::from_center_size(rect.center(), rect.size() * scale)
+}
+
 fn describe(response: &Response, name: &str) {
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
     point_at(response);
@@ -1123,14 +1141,15 @@ fn point_at(response: &Response) {
 fn icon_button(ui: &Ui, rect: Rect, id: Id, symbol: &str, font: FontId, color: Color32, hint: &str) -> Response {
     let response = ui.interact(rect, id, Sense::click());
     let hover = hover_of(ui, &response);
-    let pressed = if response.is_pointer_button_down_on() { 1.0 } else { 0.0 };
+    let squeeze = press(ui, &response);
     ui.painter()
-        .circle_filled(rect.center(), rect.width() / 2.0 - pressed, veil(0.09 * hover));
+        .circle_filled(rect.center(), rect.width() / 2.0 * squeeze, veil(0.09 * hover));
     let tone = if color == MUTED || color == FAINT {
         color.lerp_to_gamma(TEXT, hover)
     } else {
         color
     };
+    let font = FontId::new(font.size * squeeze, font.family);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, symbol, font, tone);
     describe(&response, hint);
     response.on_hover_text(hint)
@@ -1331,7 +1350,8 @@ fn track_row(ui: &mut Ui, cx: &mut Cx, items: &[Item], index: usize, number: Opt
     let hover = ui.ctx().animate_bool_with_time(response.id, engaged, HOVER_TIME);
     let playing = cx.is_playing(item);
     let mid = rect.center().y;
-    ui.painter().rect_filled(rect, ROW_RADIUS, veil(0.06 * hover));
+    let squeeze = press(ui, &response);
+    ui.painter().rect_filled(scaled(rect, squeeze), ROW_RADIUS, veil(0.06 * hover));
     if response.has_focus() {
         ui.painter()
             .rect_stroke(rect, ROW_RADIUS, Stroke::new(1.0, MUTED), StrokeKind::Inside);
@@ -1350,7 +1370,7 @@ fn track_row(ui: &mut Ui, cx: &mut Cx, items: &[Item], index: usize, number: Opt
             left += 40.0;
         }
         None => {
-            let art = Rect::from_min_size(pos2(left, mid - 20.0), Vec2::splat(40.0));
+            let art = scaled(Rect::from_min_size(pos2(left, mid - 20.0), Vec2::splat(40.0)), squeeze);
             artwork(ui, cx.art, cx.covers.of(item), art, if item.is_artist { 20.0 } else { 5.0 });
             if playing {
                 ui.painter().rect_filled(art, 5.0, shade(0.6));
@@ -1413,7 +1433,7 @@ fn track_row(ui: &mut Ui, cx: &mut Cx, items: &[Item], index: usize, number: Opt
         right -= column + 20.0;
     }
 
-    let title = if playing { ACCENT } else { TEXT };
+    let title = if playing { playing_ink() } else { TEXT };
     label(
         ui,
         pos2(left, mid - 10.0),
@@ -1433,6 +1453,18 @@ fn track_row(ui: &mut Ui, cx: &mut Cx, items: &[Item], index: usize, number: Opt
     song_menu(&response, cx, item);
 }
 
+fn shortcut_text(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("\u{2318}{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
+fn playing_ink() -> Color32 {
+    ACCENT.lerp_to_gamma(TEXT, 0.18)
+}
+
 fn card(ui: &Ui, cx: &mut Cx, items: &[Item], index: usize, cell: Rect, id: Id) {
     let item = &items[index];
     let response = ui.interact(cell, id, Sense::click());
@@ -1442,7 +1474,8 @@ fn card(ui: &Ui, cx: &mut Cx, items: &[Item], index: usize, cell: Rect, id: Id) 
         0.14,
     );
     let playing = cx.is_playing(item);
-    let art = Rect::from_min_size(cell.min, Vec2::splat(cell.width()));
+    let flat = Rect::from_min_size(cell.min, Vec2::splat(cell.width()));
+    let art = scaled(flat, press(ui, &response));
     let radius = if item.is_artist { art.width() / 2.0 } else { ART_RADIUS };
     artwork(ui, cx.art, cx.covers.of(item), art, radius);
     if hover > 0.0 || playing {
@@ -1459,17 +1492,17 @@ fn card(ui: &Ui, cx: &mut Cx, items: &[Item], index: usize, cell: Rect, id: Id) 
     if response.has_focus() {
         ui.painter().rect_stroke(art, radius, Stroke::new(1.5, TEXT), StrokeKind::Inside);
     }
-    let title = if playing { ACCENT } else { TEXT };
+    let title = if playing { playing_ink() } else { TEXT };
     label(
         ui,
-        pos2(cell.left(), art.bottom() + 22.0),
+        pos2(cell.left(), flat.bottom() + 22.0),
         Align2::LEFT_CENTER,
         &item.title,
         medium(14.0),
         title,
         cell.width(),
     );
-    let below = pos2(cell.left(), art.bottom() + 42.0);
+    let below = pos2(cell.left(), flat.bottom() + 42.0);
     byline(ui, cx.out, item, id.with("artist"), below, sans(13.0), cell.width());
     describe(&response, &item.title);
     if response.clicked() {
@@ -1487,16 +1520,20 @@ fn compact(ui: &Ui, cx: &mut Cx, items: &[Item], index: usize, cell: Rect, id: I
         HOVER_TIME,
     );
     let playing = cx.is_playing(item);
-    ui.painter().rect_filled(cell, ROW_RADIUS, veil(0.06 * hover));
+    let squeeze = press(ui, &response);
+    ui.painter().rect_filled(scaled(cell, squeeze), ROW_RADIUS, veil(0.06 * hover));
     let side = if large { HOME_COMPACT_ART } else { 48.0 };
-    let art = Rect::from_min_size(pos2(cell.left() + 8.0, cell.center().y - side / 2.0), Vec2::splat(side));
+    let art = scaled(
+        Rect::from_min_size(pos2(cell.left() + 8.0, cell.center().y - side / 2.0), Vec2::splat(side)),
+        squeeze,
+    );
     artwork(ui, cx.art, cx.covers.of(item), art, if item.is_artist { side / 2.0 } else { 6.0 });
     if playing {
         ui.painter().rect_filled(art, 6.0, shade(0.6));
         bars(ui, art.center(), !cx.paused);
     }
     let (left, width) = (art.right() + 14.0, cell.right() - art.right() - 26.0);
-    let title = if playing { ACCENT } else { TEXT };
+    let title = if playing { playing_ink() } else { TEXT };
     label(
         ui,
         pos2(left, cell.center().y - 10.0),
@@ -1537,6 +1574,13 @@ fn grid(ui: &mut Ui, count: usize, columns: usize, cell: Vec2, gap: Vec2, mut pa
 }
 
 #[derive(Clone, Copy)]
+struct SectionState {
+    numbered: bool,
+    fetchable: bool,
+    loading: bool,
+}
+
+#[derive(Clone, Copy)]
 struct SectionLook {
     title: f32,
     home: bool,
@@ -1556,16 +1600,42 @@ fn continue_card(ui: &Ui, cx: &mut Cx, items: &[Item], cell: Rect, id: Id) {
     let hover = hover_of(ui, &response);
     let playing = cx.is_playing(item);
     ui.painter().rect_filled(cell, CARD_RADIUS + 2.0, veil(0.05 + 0.04 * hover));
-    ui.painter()
-        .rect_stroke(cell, CARD_RADIUS + 2.0, Stroke::new(1.0, veil(0.06 + 0.05 * hover)), StrokeKind::Inside);
+    ui.painter().rect_stroke(
+        cell,
+        CARD_RADIUS + 2.0,
+        Stroke::new(1.0, veil(0.06 + 0.05 * hover)),
+        StrokeKind::Inside,
+    );
     let art = Rect::from_min_size(cell.min + vec2(16.0, 16.0), Vec2::splat(CONTINUE_ART));
-    artwork(ui, cx.art, cx.covers.of(item), art, if item.is_artist { CONTINUE_ART / 2.0 } else { ART_RADIUS });
+    artwork(
+        ui,
+        cx.art,
+        cx.covers.of(item),
+        art,
+        if item.is_artist { CONTINUE_ART / 2.0 } else { ART_RADIUS },
+    );
     let button = Rect::from_center_size(pos2(cell.right() - 16.0 - 20.0, cell.center().y), Vec2::splat(40.0));
     let left = art.right() + 18.0;
     let width = (button.left() - left - 14.0).max(60.0);
-    let title = if playing { ACCENT } else { TEXT };
-    label(ui, pos2(left, cell.center().y - 12.0), Align2::LEFT_CENTER, &item.title, bold(20.0), title, width);
-    byline(ui, cx.out, item, id.with("artist"), pos2(left, cell.center().y + 14.0), sans(14.0), width);
+    let title = if playing { playing_ink() } else { TEXT };
+    label(
+        ui,
+        pos2(left, cell.center().y - 12.0),
+        Align2::LEFT_CENTER,
+        &item.title,
+        bold(20.0),
+        title,
+        width,
+    );
+    byline(
+        ui,
+        cx.out,
+        item,
+        id.with("artist"),
+        pos2(left, cell.center().y + 14.0),
+        sans(14.0),
+        width,
+    );
     let lit = 0.78 + 0.22 * hover;
     ui.painter().circle_filled(button.center(), 20.0, ACCENT.gamma_multiply(lit));
     let symbol = if playing && !cx.paused { icon::PAUSE } else { icon::PLAY };
@@ -1578,16 +1648,12 @@ fn continue_card(ui: &Ui, cx: &mut Cx, items: &[Item], cell: Rect, id: Id) {
     song_menu(&response, cx, &items[0]);
 }
 
-fn section_view(
-    ui: &mut Ui,
-    cx: &mut Cx,
-    section: &Section,
-    id: Id,
-    numbered: bool,
-    fetchable: bool,
-    loading: bool,
-    look: SectionLook,
-) -> bool {
+fn section_view(ui: &mut Ui, cx: &mut Cx, section: &Section, id: Id, state: SectionState, look: SectionLook) -> bool {
+    let SectionState {
+        numbered,
+        fetchable,
+        loading,
+    } = state;
     let (title, layout, items) = (section.title.as_str(), section.layout, section.items.as_slice());
     let width = ui.available_width();
     let (cards, card_width) = columns(width, CARD_MIN, look.gap());
@@ -1602,7 +1668,15 @@ fn section_view(
     let mut open = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
     if !title.is_empty() || foldable {
         let (row, _) = ui.allocate_exact_size(vec2(width, look.title + 12.0), Sense::hover());
-        label(ui, row.left_center(), Align2::LEFT_CENTER, title, bold(look.title), TEXT, width - 120.0);
+        label(
+            ui,
+            row.left_center(),
+            Align2::LEFT_CENTER,
+            title,
+            bold(look.title),
+            TEXT,
+            width - 120.0,
+        );
         if loading {
             egui::Spinner::new()
                 .color(ACCENT)
@@ -1917,9 +1991,11 @@ fn page(ui: &mut Ui, cx: &mut Cx, load: Option<&Load>, pinned: &[Item], sidebar:
                     cx,
                     section,
                     id,
-                    numbered,
-                    page.header.as_ref().is_some_and(|header| header.is_artist),
-                    loading,
+                    SectionState {
+                        numbered,
+                        fetchable: page.header.as_ref().is_some_and(|header| header.is_artist),
+                        loading,
+                    },
                     look,
                 ) {
                     cx.out.push(Action::ShowAll(index));
@@ -1954,10 +2030,10 @@ fn page(ui: &mut Ui, cx: &mut Cx, load: Option<&Load>, pinned: &[Item], sidebar:
 fn mood_target(tint: Option<Color32>, floor: Color32, brightness: f32) -> Color32 {
     let target = tint.map_or(floor, |tint| {
         let mut color = Hsva::from(tint);
-        if color.s < 0.2 {
+        if color.v < 0.2 || color.s < 0.08 {
             return floor.lerp_to_gamma(tint, 0.6);
         }
-        color.s = (color.s * 1.5).min(0.8);
+        color.s = (color.s * 1.8).min(0.85);
         color.v = brightness;
         floor.lerp_to_gamma(Color32::from(color), 0.8)
     });
@@ -2091,6 +2167,14 @@ fn topbar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
         .inner;
     if std::mem::take(&mut app.focus_search) {
         response.request_focus();
+        let id = response.id;
+        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+            let end = egui::text::CCursor::new(app.query.chars().count());
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), end)));
+            state.store(ui.ctx(), id);
+        }
     }
     if response.changed() {
         app.typed = Some(Instant::now());
@@ -2108,8 +2192,13 @@ fn topbar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
     );
     let trailing = pos2(field.right() - 24.0, mid);
     if app.query.is_empty() {
-        ui.painter()
-            .text(pos2(field.right() - 16.0, mid), Align2::RIGHT_CENTER, "Ctrl K", sans(12.0), FAINT);
+        ui.painter().text(
+            pos2(field.right() - 16.0, mid),
+            Align2::RIGHT_CENTER,
+            shortcut_text("K"),
+            sans(12.0),
+            FAINT,
+        );
     } else if icon_button(
         ui,
         Rect::from_center_size(trailing, Vec2::splat(30.0)),
@@ -2138,7 +2227,7 @@ fn content(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
     let playing = app.now_playing().map(|item| (app.saved.covers.of(item), BAR_ART));
     let picture = |source: Option<(&str, f32)>| source.and_then(|(thumb, size)| app.art.get(ui.ctx(), thumb, size));
     let tint = picture(header).or_else(|| picture(playing)).map(|picture| picture.tint);
-    let glow = mood(ui, "ambient", tint, BASE, 0.36);
+    let glow = mood(ui, "ambient", tint, BASE, 0.2);
     let haze = Rect::from_min_size(area.min, vec2(area.width(), AMBIENT_HEIGHT.min(area.height())));
     wash(ui.painter(), haze, glow, BASE);
     topbar(app, ui, out);
@@ -2237,6 +2326,14 @@ fn content(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
             }
         });
     });
+
+    let edge = scrolled.inner_rect.top() - ui.visuals().clip_rect_margin;
+    let backdrop = glow.lerp_to_gamma(BASE, ((edge - haze.top()) / haze.height()).clamp(0.0, 1.0));
+    let fade = Rect::from_min_size(
+        pos2(area.left(), edge),
+        vec2(area.width(), TOPBAR_FADE + ui.visuals().clip_rect_margin),
+    );
+    wash(ui.painter(), fade, backdrop, Color32::TRANSPARENT);
 
     let past_hero = scrolled.state.offset.y > HERO_ART - 36.0;
     let stuck = ui
@@ -4356,7 +4453,7 @@ fn paint_sidebar_folder(ui: &Ui, rect: Rect, folder: &Folder, hover: f32, drop_h
 fn sidebar_collapsed(app: &App, ui: &mut Ui, area: Rect, catalog: &Catalog, out: &mut Vec<Action>) {
     let (brand, _) = ui.allocate_exact_size(vec2(area.width(), RAIL_BRAND_HEIGHT), Sense::hover());
     mark(ui, pos2(brand.center().x, brand.top() + PANEL_TOGGLE_TOP), 13.0);
-    if nav_rail_item(ui, icon::SIDEBAR_SIMPLE, "Expand sidebar (Ctrl+B)", false).clicked() {
+    if nav_rail_item(ui, icon::SIDEBAR_SIMPLE, &format!("Expand sidebar ({})", shortcut_text("B")), false).clicked() {
         out.push(Action::SidebarCollapsed(false));
     }
     ui.add_space(RAIL_GROUP_GAP);
@@ -4572,7 +4669,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
         collapse_slot,
         Id::new("sidebar-collapse"),
         icon::SIDEBAR_SIMPLE,
-        "Collapse sidebar (Ctrl+B)",
+        &format!("Collapse sidebar ({})", shortcut_text("B")),
     )
     .clicked()
     {
@@ -5502,7 +5599,7 @@ fn queue_contents(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
     let tint = cover
         .and_then(|cover| app.art.get(ui.ctx(), cover, BAR_ART))
         .map(|picture| picture.tint);
-    let glow = mood(ui, "queue-glow", tint, PANEL, 0.3);
+    let glow = mood(ui, "queue-glow", tint, PANEL, 0.17);
     let haze = Rect::from_min_size(area.min, vec2(area.width(), AMBIENT_HEIGHT.min(area.height())));
     wash(ui.painter(), haze, glow, PANEL);
     ui.painter().vline(area.left() + 0.5, area.y_range(), Stroke::new(1.0, veil(0.06)));
@@ -5616,6 +5713,21 @@ fn lyrics_view(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
     let moved = ui.data(|data| data.get_temp::<Option<usize>>(follow)) != Some(sung);
     ui.data_mut(|data| data.insert_temp(follow, sung));
     let width = ui.available_width();
+    let track_key = Id::new(app.lyrics.as_ref().map(|(track, _)| track.as_str()));
+    let manual_id = Id::new("lyrics-manual");
+    let view = ui.clip_rect();
+    let scrolling = ui.rect_contains_pointer(view) && ui.input(|input| input.raw_scroll_delta.y != 0.0);
+    let on_scrollbar = ui.input(|input| {
+        input.pointer.primary_down()
+            && input
+                .pointer
+                .interact_pos()
+                .is_some_and(|at| view.contains(at) && at.x > view.right() - 16.0)
+    });
+    if (scrolling || on_scrollbar) && lyrics.synced {
+        ui.data_mut(|data| data.insert_temp(manual_id, Some(track_key)));
+    }
+    let manual = ui.data(|data| data.get_temp::<Option<Id>>(manual_id)) == Some(Some(track_key));
     let romanized = app.saved.lyrics_romanized;
     if lyrics.romanized.iter().any(Option::is_some) && switch_row(ui, vec2(width, 38.0), icon::TRANSLATE, "Show romanization", romanized) {
         out.push(Action::RomanizeLyrics(!romanized));
@@ -5641,38 +5753,66 @@ fn lyrics_view(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
         _ => None,
     };
     let sense = if lyrics.synced { Sense::click() } else { Sense::hover() };
+    let heights_key = Id::new((
+        "lyrics-heights",
+        app.lyrics.as_ref().map(|(track, _)| track.as_str()),
+        width as i32,
+        romanized,
+        translations.map(|lines| lines.len()),
+        lyrics.lines.len(),
+    ));
+    let known: Option<Vec<f32>> = ui.data(|data| data.get_temp(heights_key));
+    let mut measured = Vec::with_capacity(lyrics.lines.len());
     for (index, (start, line)) in lyrics.lines.iter().enumerate() {
         if line.is_empty() {
             ui.add_space(18.0);
+            measured.push(0.0);
             continue;
         }
-        let galley = fit(ui, line, bold(20.0), TEXT, width, 4);
-        let reading = lyrics
-            .romanized
-            .get(index)
-            .and_then(Option::as_deref)
-            .filter(|_| romanized)
-            .map(|reading| fit(ui, reading, sans(15.0), TEXT, width, 3));
-        let meaning = translations
-            .and_then(|lines| lines.get(index))
-            .and_then(Option::as_deref)
-            .map(|meaning| fit(ui, meaning, sans(15.0), TEXT, width, 3));
-        let meaning_height = meaning.as_ref().map_or(0.0, |meaning| meaning.size().y + 2.0);
-        let reading_height = reading.as_ref().map_or(0.0, |reading| reading.size().y + 2.0);
-        let line_height = galley.size().y;
-        let (rect, response) = ui.allocate_exact_size(vec2(width, line_height + reading_height + meaning_height + 14.0), sense);
+        let layout = |ui: &Ui| {
+            let galley = fit(ui, line, bold(LYRIC_SIZE), TEXT, width, 4);
+            let reading = lyrics
+                .romanized
+                .get(index)
+                .and_then(Option::as_deref)
+                .filter(|_| romanized)
+                .map(|reading| fit(ui, reading, sans(15.0), TEXT, width, 3));
+            let meaning = translations
+                .and_then(|lines| lines.get(index))
+                .and_then(Option::as_deref)
+                .map(|meaning| fit(ui, meaning, sans(15.0), TEXT, width, 3));
+            let height = galley.size().y
+                + reading.as_ref().map_or(0.0, |reading| reading.size().y + 2.0)
+                + meaning.as_ref().map_or(0.0, |meaning| meaning.size().y + 2.0)
+                + 14.0;
+            (galley, reading, meaning, height)
+        };
+        let remembered = known.as_ref().and_then(|heights| heights.get(index)).copied();
+        let (rect, response, parts) = match remembered {
+            Some(height) => {
+                let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
+                let parts = ui.is_rect_visible(rect).then(|| layout(ui));
+                (rect, response, parts)
+            }
+            None => {
+                let parts = layout(ui);
+                let (rect, response) = ui.allocate_exact_size(vec2(width, parts.3), sense);
+                (rect, response, Some(parts))
+            }
+        };
+        measured.push(rect.height());
         let current = sung == Some(index);
-        if current && moved {
+        if current && moved && !manual {
             ui.scroll_to_rect(rect, Some(Align::Center));
         }
-        if !ui.is_rect_visible(rect) {
-            continue;
-        }
+        let Some((galley, reading, meaning, _)) = parts else { continue };
+        let line_height = galley.size().y;
+        let reading_height = reading.as_ref().map_or(0.0, |reading| reading.size().y + 2.0);
         let lit = ui
             .ctx()
             .animate_bool_with_time(response.id.with("lit"), current || !lyrics.synced, 0.25);
         let hover = hover_of(ui, &response);
-        let ink = TEXT.gamma_multiply(0.34 + 0.66 * lit.max(0.5 * hover));
+        let ink = TEXT.gamma_multiply(LYRIC_DIM + (1.0 - LYRIC_DIM) * lit.max(0.5 * hover));
         ui.painter().galley_with_override_text_color(rect.min + vec2(0.0, 7.0), galley, ink);
         if let Some(reading) = reading {
             let tone = ink.gamma_multiply(0.7);
@@ -5689,7 +5829,53 @@ fn lyrics_view(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
             point_at(&response);
         }
         if response.clicked() {
+            ui.data_mut(|data| data.insert_temp(manual_id, None::<Id>));
             out.push(Action::Seek(*start));
+        }
+    }
+    if known.is_none() {
+        ui.data_mut(|data| data.insert_temp(heights_key, measured));
+    }
+    if manual && lyrics.synced && sung.is_some() {
+        let view = ui.clip_rect();
+        let size = vec2(156.0, 36.0);
+        let pill = Rect::from_center_size(pos2(view.center().x, view.bottom() - 28.0), size);
+        let response = ui.interact(pill, Id::new("lyrics-resume"), Sense::click());
+        let hover = hover_of(ui, &response);
+        let painter = ui.painter();
+        painter.add(
+            Shadow {
+                offset: [0, 4],
+                blur: 14,
+                spread: 0,
+                color: shade(0.5),
+            }
+            .as_shape(pill, 18.0),
+        );
+        painter.rect_filled(pill, 18.0, FLOATING.lerp_to_gamma(Color32::WHITE, 0.06 * hover));
+        painter.rect_stroke(pill, 18.0, Stroke::new(1.0, veil(0.12)), StrokeKind::Inside);
+        painter.text(
+            pill.center() + vec2(8.0, 0.0),
+            Align2::CENTER_CENTER,
+            "Follow lyrics",
+            medium(13.5),
+            TEXT,
+        );
+        painter.text(
+            pill.left_center() + vec2(18.0, 0.0),
+            Align2::CENTER_CENTER,
+            icon::CARET_DOWN,
+            glyph(14.0),
+            ACCENT,
+        );
+        point_at(&response);
+        describe(&response, "Follow lyrics");
+        if response.clicked() {
+            ui.data_mut(|data| {
+                data.insert_temp(manual_id, None::<Id>);
+                data.remove_temp::<Option<usize>>(follow);
+            });
+            ui.ctx().request_repaint();
         }
     }
     ui.add_space(12.0);
@@ -5731,14 +5917,26 @@ fn queue_rows(app: &App, ui: &mut Ui, heading: bool, out: &mut Vec<Action>) -> b
     }
     let pointer = ui.ctx().pointer_interact_pos();
     let grab = Id::new("queue-grab");
-    let rows: Vec<(Rect, Response)> = (0..queue.len())
+    let carrying = Id::new(("queue-carrying", heading));
+    let count = queue.len();
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), count as f32 * QUEUE_ROW), Sense::hover());
+    let slot_of = |index: usize| Rect::from_min_size(area.min + vec2(0.0, index as f32 * QUEUE_ROW), vec2(area.width(), QUEUE_ROW));
+    let clip = ui.clip_rect();
+    let first = (((clip.top() - area.top()) / QUEUE_ROW).floor().max(0.0) as usize).min(count);
+    let last = (((clip.bottom() - area.top()) / QUEUE_ROW).ceil().max(0.0) as usize).min(count);
+    let held_index = ui.data(|data| data.get_temp::<usize>(carrying)).filter(|index| *index < count);
+    let visible = first.saturating_sub(1)..(last + 1).min(count);
+    let rows: Vec<(usize, Rect, Response)> = visible
+        .clone()
+        .chain(held_index.filter(|index| !visible.contains(index)))
         .map(|index| {
             let sense = if index >= upcoming {
                 Sense::click_and_drag()
             } else {
                 Sense::click()
             };
-            ui.allocate_exact_size(vec2(ui.available_width(), QUEUE_ROW), sense)
+            let slot = slot_of(index);
+            (index, slot, ui.interact(slot, ui.id().with(("queue-row", index)), sense))
         })
         .collect();
     if let Some(current) = current {
@@ -5746,22 +5944,34 @@ fn queue_rows(app: &App, ui: &mut Ui, heading: bool, out: &mut Vec<Action>) -> b
         let playing = &queue[current].video_id;
         if ui.data(|data| data.get_temp::<String>(seen)).as_ref() != Some(playing) {
             ui.data_mut(|data| data.insert_temp(seen, playing.clone()));
-            ui.scroll_to_rect(rows[current].0, Some(Align::TOP));
+            ui.scroll_to_rect(slot_of(current), Some(Align::TOP));
         }
     }
-    let carried = rows.iter().position(|(_, row)| row.dragged() || row.drag_stopped());
-    if let (Some((slot, _)), Some(pointer)) = (rows.iter().find(|(_, row)| row.drag_started()), pointer) {
-        ui.data_mut(|data| data.insert_temp(grab, pointer.y - slot.top()));
+    let carried = rows
+        .iter()
+        .find(|(.., row)| row.dragged() || row.drag_stopped())
+        .map(|(index, ..)| *index);
+    if let Some((index, slot, _)) = rows.iter().find(|(.., row)| row.drag_started())
+        && let Some(pointer) = pointer
+    {
+        ui.data_mut(|data| {
+            data.insert_temp(grab, pointer.y - slot.top());
+            data.insert_temp(carrying, *index);
+        });
+    }
+    if rows.iter().any(|(.., row)| row.drag_stopped()) || (held_index.is_some() && carried.is_none()) {
+        ui.data_mut(|data| data.remove_temp::<usize>(carrying));
     }
     let held = ui.data(|data| data.get_temp::<f32>(grab)).unwrap_or(QUEUE_ROW / 2.0);
-    let moving = carried.zip(pointer).filter(|_| upcoming < queue.len()).map(|(from, pointer)| {
+    let moving = carried.zip(pointer).filter(|_| upcoming < count).map(|(from, pointer)| {
         let lifted = pointer.y - held;
-        let first = rows[upcoming].0.top();
+        let first = slot_of(upcoming).top();
         let over = ((lifted + QUEUE_ROW / 2.0 - first) / QUEUE_ROW).floor().max(0.0) as usize;
-        (from, (upcoming + over).min(rows.len() - 1), lifted)
+        (from, (upcoming + over).min(count - 1), lifted)
     });
     let glide = if moving.is_some() { 0.12 } else { 0.0 };
-    for (index, (slot, response)) in rows.iter().enumerate() {
+    for (index, slot, response) in &rows {
+        let (index, slot) = (*index, *slot);
         let item = &queue[index];
         let aside = match moving {
             Some((from, to, _)) if from < index && index <= to => -QUEUE_ROW,
@@ -5783,7 +5993,7 @@ fn queue_rows(app: &App, ui: &mut Ui, heading: bool, out: &mut Vec<Action>) -> b
             ui.painter()
                 .rect_filled(slot.expand2(vec2(8.0, 0.0)), ROW_RADIUS, ACCENT.gamma_multiply(0.14 + 0.08 * hover));
         }
-        let ink = if is_current { ACCENT } else { TEXT };
+        let ink = if is_current { playing_ink() } else { TEXT };
         let (below, width) = queue_row(&row, &app.art, app.saved.covers.of(item), &item.title, slot, hover, ink);
         byline(&row, out, item, response.id.with("artist"), below, sans(12.5), width);
         describe(response, &item.title);
@@ -5810,7 +6020,10 @@ fn queue_rows(app: &App, ui: &mut Ui, heading: bool, out: &mut Vec<Action>) -> b
     }
 
     let Some((from, to, lifted)) = moving else { return true };
-    let (slot, response) = &rows[from];
+    let slot = slot_of(from);
+    let Some((.., response)) = rows.iter().find(|(index, ..)| *index == from) else {
+        return true;
+    };
     if response.drag_stopped() {
         let gap = if to > from { to + 1 } else { to };
         out.push(Action::Move(from, gap));
@@ -5850,10 +6063,12 @@ fn now_playing(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Color32 {
     match app.art.get(ui.ctx(), cover, 1.0) {
         Some(blur) => {
             let fill = Rect::from_center_size(area.center(), Vec2::splat(area.width().max(area.height())));
-            let dark = Color32::from_gray(STAGE_BLUR);
+            let colourless = blur.tint == crate::art::NEUTRAL_TINT;
+            let level = if colourless { STAGE_BLUR_COLOURLESS } else { STAGE_BLUR };
+            let dark = Color32::from_gray(level);
             egui::Image::from_texture((blur.id, fill.size())).tint(dark).paint_at(ui, fill);
-            wash(ui.painter(), area, Color32::TRANSPARENT, PANEL);
-            let scale = |channel: u8| (channel as u16 * STAGE_BLUR as u16 / 255) as u8;
+            wash(ui.painter(), area, shade(if colourless { 0.35 } else { 0.12 }), PANEL);
+            let scale = |channel: u8| (channel as u16 * level as u16 / 255) as u8;
             glow = Color32::from_rgb(scale(blur.tint.r()), scale(blur.tint.g()), scale(blur.tint.b()));
         }
         None => wash(ui.painter(), area, glow, PANEL),
@@ -5915,9 +6130,10 @@ fn now_playing(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Color32 {
         at.x = tab.rect.right() + 6.0;
     }
     let body = Rect::from_min_max(pos2(card.left(), card.top() + 56.0), card.max);
+    let side = if lyrics { 24 } else { 20 };
     let margin = Margin {
-        left: 20,
-        right: 20,
+        left: side,
+        right: side,
         top: 6,
         bottom: 14,
     };
@@ -6191,7 +6407,11 @@ fn player_bar(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Scrub {
         out.push(Action::Volume(if volume > 0.0 { 0.0 } else { restored }));
     }
     right -= 38.0;
-    let queue = if app.queue_shown() && !queue_dismissed(ui.ctx()) { ACCENT } else { MUTED };
+    let queue = if app.queue_shown() && !queue_dismissed(ui.ctx()) {
+        ACCENT
+    } else {
+        MUTED
+    };
     if icon_button(
         ui,
         Rect::from_center_size(pos2(right, mid), Vec2::splat(34.0)),
@@ -6502,7 +6722,11 @@ mod tests {
         let contrast = |ink: Color32, paper: Color32| (luminance(ink) + 0.05) / (luminance(paper) + 0.05);
         let over = |ink: Color32, paper: Color32| {
             let alpha = ink.a() as f32 / 255.0;
-            let mix = |front: u8, back: u8| (front as f32 / alpha.max(0.01) * alpha + back as f32 * (1.0 - alpha)).round().min(255.0) as u8;
+            let mix = |front: u8, back: u8| {
+                (front as f32 / alpha.max(0.01) * alpha + back as f32 * (1.0 - alpha))
+                    .round()
+                    .min(255.0) as u8
+            };
             Color32::from_rgb(mix(ink.r(), paper.r()), mix(ink.g(), paper.g()), mix(ink.b(), paper.b()))
         };
         let tints = [
@@ -6516,7 +6740,7 @@ mod tests {
             Some(rgb(0x141518)),
         ];
         for tint in tints {
-            for (floor, brightness) in [(BASE, 0.36), (PANEL, 0.3), (PANEL, 0.46), (PANEL, 0.16)] {
+            for (floor, brightness) in [(BASE, 0.2), (PANEL, 0.17), (PANEL, 0.46), (PANEL, 0.16)] {
                 let paper = mood_target(tint, floor, brightness);
                 assert!(contrast(TEXT, paper) >= 7.0, "{tint:?} text");
                 assert!(contrast(over(MUTED, paper), paper) >= 4.5, "{tint:?} muted");

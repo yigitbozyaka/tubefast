@@ -36,6 +36,7 @@ enum Step {
     NowPlaying,
     Lyrics,
     Queue,
+    Fill(usize),
     Shot(PathBuf),
     Bench { name: String, seconds: f32, scrolling: bool },
     Rss,
@@ -73,6 +74,7 @@ fn parse_line(line: &str) -> Result<Step, String> {
         "nowplaying" => Step::NowPlaying,
         "lyrics" => Step::Lyrics,
         "queue" => Step::Queue,
+        "fill" => Step::Fill(number(words.next(), line)? as usize),
         "shot" if !rest.is_empty() => Step::Shot(PathBuf::from(rest)),
         "bench" => Step::Bench {
             name: words.next().ok_or_else(|| format!("bench needs a name in '{line}'"))?.to_owned(),
@@ -301,17 +303,29 @@ impl Capture {
             }
             Step::Go(route) => app.apply(Action::Go(route.clone()), playback),
             Step::Click(at) => match stage {
-                0 => self.events.push(Event::PointerMoved(*at)),
-                1 => self.events.push(self.button(*at, true)),
+                0 => {
+                    self.events.push(Event::PointerMoved(*at));
+                    return Progress::Continue;
+                }
+                1 => {
+                    self.events.push(self.button(*at, true));
+                    return Progress::Continue;
+                }
                 _ => {
                     self.events.push(self.button(*at, false));
                     self.pointer = *at;
                     return Progress::Done;
                 }
             },
-            Step::Hover(at) => self.events.push(Event::PointerMoved(*at)),
+            Step::Hover(at) => {
+                self.pointer = *at;
+                self.events.push(Event::PointerMoved(*at));
+            }
             Step::Scroll(at, delta) => match stage {
-                0 => self.events.push(Event::PointerMoved(*at)),
+                0 => {
+                    self.events.push(Event::PointerMoved(*at));
+                    return Progress::Continue;
+                }
                 _ => {
                     self.events.push(Event::MouseWheel {
                         unit: MouseWheelUnit::Point,
@@ -348,6 +362,12 @@ impl Capture {
             Step::Queue => {
                 if !app.queue_shown() {
                     app.apply(Action::ToggleQueue, playback);
+                }
+            }
+            Step::Fill(count) => {
+                let songs: Vec<_> = app.saved.queue.iter().cloned().cycle().take(*count).collect();
+                if !songs.is_empty() {
+                    app.apply(Action::Play(songs, 0), playback);
                 }
             }
             Step::Shot(path) => {

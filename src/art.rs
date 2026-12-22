@@ -292,7 +292,7 @@ fn load(disk: Option<&Arc<Store>>, download: &dyn Fn(&str) -> Option<Vec<u8>>, u
 }
 
 const HUE_BINS: usize = 24;
-const NEUTRAL_TINT: Color32 = Color32::from_rgb(20, 21, 24);
+pub const NEUTRAL_TINT: Color32 = Color32::from_rgb(20, 21, 24);
 const MIN_VIVID_SHARE: f32 = 0.012;
 
 fn dominant_vivid(image: &image::RgbaImage) -> Color32 {
@@ -323,8 +323,8 @@ fn dominant_vivid(image: &image::RgbaImage) -> Color32 {
         let bin = ((hue / 6.0 * HUE_BINS as f32) as usize).min(HUE_BINS - 1);
         let strength = saturation * saturation * high;
         weight[bin] += strength;
-        for channel in 0..3 {
-            sum[bin][channel] += rgb[channel] * strength;
+        for (total, value) in sum[bin].iter_mut().zip(rgb) {
+            *total += value * strength;
         }
     }
     let score = |bin: usize| weight[bin] + 0.5 * (weight[(bin + 1) % HUE_BINS] + weight[(bin + HUE_BINS - 1) % HUE_BINS]);
@@ -371,7 +371,10 @@ mod tests {
     }
 
     fn image_of(pixels: &[([u8; 3], usize)]) -> image::RgbaImage {
-        let all: Vec<[u8; 3]> = pixels.iter().flat_map(|(color, count)| std::iter::repeat_n(*color, *count)).collect();
+        let all: Vec<[u8; 3]> = pixels
+            .iter()
+            .flat_map(|(color, count)| std::iter::repeat_n(*color, *count))
+            .collect();
         image::RgbaImage::from_fn(all.len() as u32, 1, |x, _| {
             let color = all[x as usize];
             image::Rgba([color[0], color[1], color[2], 255])
