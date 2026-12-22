@@ -9,3 +9,4 @@
 - Lyrics are larger and easier to read, with a Follow lyrics button after you scroll
 - Home is roomier with bigger headings, the empty queue panel stays out of the way, and buttons press in when clicked
 - Fancy letters in artist names no longer show as empty boxes, and shortcut hints show the keys of your system
+- Songs no longer stop after about a minute when YouTube drops the link

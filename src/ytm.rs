@@ -159,11 +159,23 @@ impl Page {
 #[derive(Clone)]
 pub struct Stream {
     pub url: String,
+    pub itag: u64,
     pub len: u64,
     pub duration_ms: u64,
     pub opus: bool,
     pub gain: f32,
+    pub visitor: String,
     pub fallback: Option<Box<Stream>>,
+}
+
+impl Stream {
+    fn issued_to(mut self, visitor: String) -> Self {
+        if let Some(fallback) = &mut self.fallback {
+            fallback.visitor.clone_from(&visitor);
+        }
+        self.visitor = visitor;
+        self
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -315,6 +327,13 @@ impl Client {
 
     pub fn visitor(&self) -> String {
         self.visitor.lock().unwrap().clone()
+    }
+
+    pub fn retire_visitor(&self, refused: &str) {
+        let mut known = self.visitor.lock().unwrap();
+        if *known == refused {
+            known.clear();
+        }
     }
 
     pub fn set_session(&self, cookie: Option<String>) {
@@ -735,7 +754,9 @@ impl Client {
         if !current() {
             return Ok(None);
         }
-        audio(&response).map(Some).ok_or_else(|| stream_error(&response))
+        audio(&response)
+            .map(|stream| Some(stream.issued_to(self.visitor())))
+            .ok_or_else(|| stream_error(&response))
     }
 
     fn player(&self, video_id: &str, current: &impl Fn() -> bool) -> Result<Option<Value>, String> {
@@ -1104,10 +1125,12 @@ fn audio(response: &Value) -> Option<Stream> {
             .find(|format| format["itag"].as_u64() == Some(itag) && format["audioTrack"]["id"] == preferred["audioTrack"]["id"])?;
         Some(Stream {
             url: format["url"].as_str()?.to_owned(),
+            itag,
             len: declared_length(format),
             duration_ms: format["approxDurationMs"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
             opus: itag == OPUS_ITAG,
             gain: loudness_gain(response, format),
+            visitor: String::new(),
             fallback: None,
         })
     };
@@ -2221,6 +2244,15 @@ mod tests {
         assert!(both.opus && both.fallback.is_some_and(|aac| aac.len == 10));
         let neither = audio(&response(vec![format(OPUS_ITAG, None), format(AAC_ITAG, None)])).unwrap();
         assert!(neither.opus && neither.fallback.is_some());
+    }
+
+    #[test]
+    fn only_the_visitor_that_was_refused_is_replaced() {
+        let client = Client::new("first".to_owned());
+        client.retire_visitor("older");
+        assert_eq!(client.visitor(), "first");
+        client.retire_visitor("first");
+        assert_eq!(client.visitor(), "");
     }
 
     #[test]

@@ -26,12 +26,16 @@ const FULL_POLL: Duration = Duration::from_millis(10);
 const PAUSED_POLL: Duration = Duration::from_millis(250);
 const WINDOW_POLL: Duration = Duration::from_millis(200);
 const MAX_STALLS: u32 = 5;
+const DEAD_LINK: [u16; 2] = [403, 410];
+const RENEWAL_WINDOW: Duration = Duration::from_secs(60);
+const RENEWAL_BACKOFF: [Duration; 3] = [Duration::ZERO, Duration::from_millis(300), Duration::from_secs(1)];
 const QUEUED_CHUNKS: usize = 24;
 const PRE_ROLL_MS: u64 = 80;
 const SILENCE_SAMPLES: usize = 512;
 const URL_LIFETIME: Duration = Duration::from_secs(3 * 60 * 60);
 const URL_CACHE_ENTRIES: usize = 64;
 const SELFTEST_FAR_SEEK_MS: u64 = 20 * 60 * 1000;
+const SELFTEST_PLAY_MS: u64 = 150 * 1000;
 const DEVICE_POLL: Duration = Duration::from_secs(2);
 const RELEASE_AFTER: Duration = Duration::from_secs(10);
 const LOAD_RETRIES: u32 = 3;
@@ -285,6 +289,7 @@ struct StreamState {
     cancelled: AtomicBool,
     buffered: AtomicU32,
     duration_ms: AtomicU64,
+    renewed: AtomicU32,
     current: Gate,
 }
 
@@ -294,6 +299,7 @@ impl StreamState {
             cancelled: AtomicBool::new(false),
             buffered: AtomicU32::new(0),
             duration_ms: AtomicU64::new(0),
+            renewed: AtomicU32::new(0),
             current,
         })
     }
@@ -404,6 +410,46 @@ impl Window {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Refusal {
+    DeadLink,
+    Unreachable,
+}
+
+fn refusal(error: ureq::Error) -> Refusal {
+    match error {
+        ureq::Error::Status(code, _) if DEAD_LINK.contains(&code) => Refusal::DeadLink,
+        _ => Refusal::Unreachable,
+    }
+}
+
+struct Renewals {
+    backoff: [Duration; 3],
+    spent: VecDeque<Instant>,
+}
+
+impl Renewals {
+    fn new(backoff: [Duration; 3]) -> Self {
+        Self {
+            backoff,
+            spent: VecDeque::new(),
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> Option<Duration> {
+        self.spent.retain(|at| now.duration_since(*at) < RENEWAL_WINDOW);
+        let delay = *self.backoff.get(self.spent.len())?;
+        self.spent.push_back(now);
+        Some(delay)
+    }
+}
+
+fn same_audio(stream: &ytm::Stream, itag: u64, len: u64) -> Option<&ytm::Stream> {
+    std::iter::once(stream)
+        .chain(stream.fallback.as_deref())
+        .find(|fresh| fresh.itag == itag && fresh.len == len)
+}
+
 struct Fetch {
     window: Mutex<Window>,
     changed: Condvar,
@@ -413,8 +459,14 @@ struct Fetch {
 }
 
 impl Fetch {
-    fn start(yt: &ytm::Client, url: String, len: u64, state: Arc<StreamState>) -> Arc<Fetch> {
-        let (agent, user_agent) = (yt.agent.clone(), yt.player_agent());
+    fn start(
+        yt: &Arc<ytm::Client>,
+        url: String,
+        len: u64,
+        state: Arc<StreamState>,
+        renew: impl FnMut() -> Option<String> + Send + 'static,
+    ) -> Arc<Fetch> {
+        let yt = yt.clone();
         let window = Window {
             bytes: VecDeque::with_capacity(len.min(WINDOW_BYTES) as usize),
             ..Window::default()
@@ -428,7 +480,14 @@ impl Fetch {
         });
         let worker = fetch.clone();
         std::thread::spawn(move || {
-            let complete = worker.download(&agent, &url, &user_agent);
+            let get = |url: &str, from: u64, to: u64| {
+                let request = yt.agent.get(&format!("{url}&range={from}-{to}"));
+                match request.set("User-Agent", &yt.player_agent()).call() {
+                    Ok(response) => Ok(response.into_reader()),
+                    Err(error) => Err(refusal(error)),
+                }
+            };
+            let complete = worker.download(url, get, renew, Renewals::new(RENEWAL_BACKOFF));
             worker.failed.store(!complete, Relaxed);
             worker.changed.notify_all();
         });
@@ -467,24 +526,50 @@ impl Fetch {
         None
     }
 
-    fn download(&self, agent: &ureq::Agent, url: &str, user_agent: &str) -> bool {
+    fn renewed(&self, renewals: &mut Renewals, renew: &mut impl FnMut() -> Option<String>) -> Option<String> {
+        let delay = renewals.allow(Instant::now())?;
+        let window = self.window.lock().unwrap();
+        drop(self.changed.wait_timeout_while(window, delay, |_| self.current()).unwrap());
+        if !self.current() {
+            return None;
+        }
+        let fresh = renew()?;
+        self.state.renewed.fetch_add(1, Relaxed);
+        Some(fresh)
+    }
+
+    fn download<Body: Read>(
+        &self,
+        mut url: String,
+        mut get: impl FnMut(&str, u64, u64) -> Result<Body, Refusal>,
+        mut renew: impl FnMut() -> Option<String>,
+        mut renewals: Renewals,
+    ) -> bool {
         let mut stalls = 0;
         let mut block = [0u8; 16 * 1024];
         while let Some(from) = self.next_range() {
             let mut at = from;
             let to = (from + RANGE_BYTES).min(self.len) - 1;
-            let request = agent.get(&format!("{url}&range={from}-{to}")).set("User-Agent", user_agent);
-            if let Ok(response) = request.call() {
-                let mut body = response.into_reader();
-                while let Ok(read) = body.read(&mut block) {
-                    if read == 0 || !self.current() {
-                        break;
+            match get(&url, from, to) {
+                Ok(mut body) => {
+                    while let Ok(read) = body.read(&mut block) {
+                        if read == 0 || !self.current() {
+                            break;
+                        }
+                        at += read as u64;
+                        self.state.buffered.store((at * 1000 / self.len) as u32, Relaxed);
+                        self.window.lock().unwrap().bytes.extend(&block[..read]);
+                        self.changed.notify_all();
                     }
-                    at += read as u64;
-                    self.state.buffered.store((at * 1000 / self.len) as u32, Relaxed);
-                    self.window.lock().unwrap().bytes.extend(&block[..read]);
-                    self.changed.notify_all();
                 }
+                Err(Refusal::DeadLink) => match self.renewed(&mut renewals, &mut renew) {
+                    Some(fresh) => {
+                        url = fresh;
+                        continue;
+                    }
+                    None => return !self.current(),
+                },
+                Err(Refusal::Unreachable) => {}
             }
             if at > from {
                 stalls = 0;
@@ -583,13 +668,19 @@ struct Track {
 }
 
 impl Track {
-    fn open(yt: &ytm::Client, urls: &Urls, video_id: &str, generation: u64) -> Result<Track, String> {
+    fn open(yt: &Arc<ytm::Client>, urls: &Urls, video_id: &str, generation: u64) -> Result<Track, String> {
         Self::open_if(yt, urls, video_id, generation, &(Arc::new(|| true) as Gate))
             .map_err(|error| error.message)?
             .ok_or_else(|| "Stream resolution was cancelled".to_owned())
     }
 
-    fn open_if(yt: &ytm::Client, urls: &Urls, video_id: &str, generation: u64, gate: &Gate) -> Result<Option<Track>, ytm::StreamError> {
+    fn open_if(
+        yt: &Arc<ytm::Client>,
+        urls: &Urls,
+        video_id: &str,
+        generation: u64,
+        gate: &Gate,
+    ) -> Result<Option<Track>, ytm::StreamError> {
         let current = || gate();
         let Some(mut stream) = resolve_if(yt, urls, video_id, &current)? else {
             return Ok(None);
@@ -598,12 +689,12 @@ impl Track {
             return Ok(None);
         }
         let fallback = stream.fallback.take();
-        match Self::open_stream(yt, stream, video_id, generation, StreamState::new(gate.clone())) {
+        match Self::open_stream(yt, urls, stream, video_id, generation, StreamState::new(gate.clone())) {
             Ok(track) if current() => Ok(Some(track)),
             Ok(_) => Ok(None),
             Err(_) if !current() => Ok(None),
             Err(message) => match fallback {
-                Some(aac) if current() => Self::open_stream(yt, *aac, video_id, generation, StreamState::new(gate.clone()))
+                Some(aac) if current() => Self::open_stream(yt, urls, *aac, video_id, generation, StreamState::new(gate.clone()))
                     .map(Some)
                     .map_err(Into::into),
                 Some(_) => Ok(None),
@@ -613,7 +704,8 @@ impl Track {
     }
 
     fn open_stream(
-        yt: &ytm::Client,
+        yt: &Arc<ytm::Client>,
+        urls: &Urls,
         stream: ytm::Stream,
         video_id: &str,
         generation: u64,
@@ -621,15 +713,27 @@ impl Track {
     ) -> Result<Track, String> {
         let ytm::Stream {
             url,
+            itag,
             len,
             duration_ms,
             opus,
             gain,
+            mut visitor,
             ..
         } = stream;
         state.duration_ms.store(duration_ms, Relaxed);
         let seekable = Arc::new(AtomicBool::new(false));
-        let fetch = Fetch::start(yt, url, len, state.clone());
+        let renew = {
+            let (yt, urls, video_id, state) = (yt.clone(), urls.clone(), video_id.to_owned(), state.clone());
+            move || {
+                yt.retire_visitor(&visitor);
+                urls.lock().unwrap().remove(&video_id);
+                let fresh = resolve_if(&yt, &urls, &video_id, &|| state.live()).ok()??;
+                visitor.clone_from(&fresh.visitor);
+                same_audio(&fresh, itag, len).map(|fresh| fresh.url.clone())
+            }
+        };
+        let fetch = Fetch::start(yt, url, len, state.clone(), renew);
         let reader = Reader {
             fetch,
             at: 0,
@@ -1848,26 +1952,31 @@ impl Player {
 
 pub fn selftest(query: &str) -> Result<String, String> {
     let started = Instant::now();
-    let yt = ytm::Client::new(String::new());
+    let yt = Arc::new(ytm::Client::new(String::new()));
     let song = yt.search(query)?.songs().into_iter().next().ok_or("search returned no songs")?;
     let searched = started.elapsed();
     let radio = yt.radio(&song.video_id)?;
     let opening = Instant::now();
     let mut track = Track::open(&yt, &Urls::default(), &song.video_id, 0)?;
     let opened = opening.elapsed();
-    let mut frames = 0u64;
     let mut peak = 0f32;
     let mut rate = 0;
-    while frames < 3 * 44_100 {
-        let chunk = track.next_chunk(0)?.ok_or("stream ended early")?;
-        frames += (chunk.samples.len() / chunk.channels.max(1) as usize) as u64;
+    let mut played_ms = 0;
+    let playing = Instant::now();
+    while played_ms < SELFTEST_PLAY_MS {
+        let Some(chunk) = track.next_chunk(0)? else { break };
+        played_ms = chunk.start_ms;
         peak = chunk.samples.iter().fold(peak, |peak, sample| peak.max(sample.abs()));
         rate = chunk.rate;
     }
+    let played = playing.elapsed();
     if peak <= 0.001 {
         return Err("decoded audio is silent".to_owned());
     }
     let duration = track.state.duration_ms.load(Relaxed);
+    if played_ms + 2000 < SELFTEST_PLAY_MS.min(duration) {
+        return Err(format!("stream ended early at {played_ms} ms"));
+    }
     let far = if duration > SELFTEST_FAR_SEEK_MS + 60_000 {
         SELFTEST_FAR_SEEK_MS
     } else {
@@ -1882,11 +1991,13 @@ pub fn selftest(query: &str) -> Result<String, String> {
         }
     }
     Ok(format!(
-        "ok: \"{}\" by {} | search {searched:.0?} | open {opened:.0?} | {rate} Hz, peak {peak:.2} | seeks to 60s, 5s, {}s, 5s in {:.0?} | radio {} tracks | duration {duration} ms",
+        "ok: \"{}\" by {} | search {searched:.0?} | open {opened:.0?} | {rate} Hz, peak {peak:.2} | played {}s in {played:.0?} | seeks to 60s, 5s, {}s, 5s in {:.0?} | fresh links {} | radio {} tracks | duration {duration} ms",
         song.title,
         song.subtitle,
+        played_ms / 1000,
         far / 1000,
         seeking.elapsed(),
+        track.state.renewed.load(Relaxed),
         radio.len(),
     ))
 }
@@ -2706,6 +2817,169 @@ mod tests {
         })
     }
 
+    const NO_BACKOFF: [Duration; 3] = [Duration::ZERO; 3];
+
+    fn song_bytes(len: u64) -> Arc<Vec<u8>> {
+        Arc::new((0..len).map(|at| (at % 251) as u8).collect())
+    }
+
+    fn served(bytes: &[u8], from: u64, to: u64) -> Result<io::Cursor<Vec<u8>>, Refusal> {
+        Ok(io::Cursor::new(bytes[from as usize..=to as usize].to_vec()))
+    }
+
+    #[test]
+    fn a_link_that_dies_after_the_first_megabyte_is_replaced_without_losing_a_byte() {
+        let bytes = song_bytes(3 * RANGE_BYTES + 5);
+        let fetch = idle_fetch(b"", bytes.len() as u64, StreamState::new(Arc::new(|| true)));
+        let mut asked = Vec::new();
+        let get = |url: &str, from, to| {
+            asked.push((url.to_owned(), from));
+            if url == "old" && from >= RANGE_BYTES {
+                Err(Refusal::DeadLink)
+            } else {
+                served(&bytes, from, to)
+            }
+        };
+        assert!(fetch.download("old".to_owned(), get, || Some("new".to_owned()), Renewals::new(NO_BACKOFF)));
+        assert!(fetch.window.lock().unwrap().bytes.iter().eq(bytes.iter()));
+        assert_eq!(fetch.state.renewed.load(Relaxed), 1);
+        assert_eq!(asked[1..3], [("old".to_owned(), RANGE_BYTES), ("new".to_owned(), RANGE_BYTES)]);
+    }
+
+    #[test]
+    fn a_long_song_keeps_its_bytes_exact_across_new_links_and_a_far_seek() {
+        let bytes = song_bytes(WINDOW_BYTES + 2 * RANGE_BYTES);
+        let fetch = idle_fetch(b"", bytes.len() as u64, StreamState::new(Arc::new(|| true)));
+        let (worker, served_bytes) = (fetch.clone(), bytes.clone());
+        let download = std::thread::spawn(move || {
+            let get = |url: &str, from, to| {
+                let alive_until = match url {
+                    "first" => RANGE_BYTES,
+                    "second" => WINDOW_BYTES,
+                    _ => u64::MAX,
+                };
+                if from >= alive_until {
+                    Err(Refusal::DeadLink)
+                } else {
+                    served(&served_bytes, from, to)
+                }
+            };
+            let mut links = ["second", "third"].into_iter().map(str::to_owned);
+            worker.download("first".to_owned(), get, move || links.next(), Renewals::new(NO_BACKOFF))
+        });
+        let mut reader = Reader {
+            fetch: fetch.clone(),
+            at: 0,
+            seekable: Arc::default(),
+        };
+        let mut head = vec![0; 2 * RANGE_BYTES as usize];
+        reader.read_exact(&mut head).unwrap();
+        assert!(head == bytes[..head.len()]);
+        let far = WINDOW_BYTES + RANGE_BYTES;
+        reader.seek(SeekFrom::Start(far)).unwrap();
+        let mut tail = Vec::new();
+        reader.read_to_end(&mut tail).unwrap();
+        assert!(tail == bytes[far as usize..]);
+        assert_eq!(fetch.state.renewed.load(Relaxed), 2);
+        drop(reader);
+        assert!(download.join().unwrap());
+    }
+
+    #[test]
+    fn only_the_same_format_with_the_same_length_continues_a_song() {
+        let stream = |itag, len, fallback| ytm::Stream {
+            url: format!("{itag}-{len}"),
+            itag,
+            len,
+            duration_ms: 0,
+            opus: itag == 251,
+            gain: 1.0,
+            visitor: String::new(),
+            fallback,
+        };
+        let fresh = stream(251, 100, Some(Box::new(stream(140, 90, None))));
+        let url = |itag, len| same_audio(&fresh, itag, len).map(|fresh| fresh.url.as_str());
+        assert_eq!(url(251, 100), Some("251-100"));
+        assert_eq!(url(140, 90), Some("140-90"));
+        assert_eq!((url(251, 101), url(251, 90), url(250, 100)), (None, None, None));
+    }
+
+    #[test]
+    fn a_different_new_stream_gives_up_at_once_so_the_song_is_reopened() {
+        let fetch = idle_fetch(b"", 8, StreamState::new(Arc::new(|| true)));
+        let mut requests = 0;
+        let get = |_: &str, _, _| {
+            requests += 1;
+            Err::<io::Empty, _>(Refusal::DeadLink)
+        };
+        let slow = [Duration::ZERO, Duration::from_secs(60), Duration::from_secs(60)];
+        assert!(!fetch.download("old".to_owned(), get, || None, Renewals::new(slow)));
+        assert_eq!((requests, fetch.state.renewed.load(Relaxed)), (1, 0));
+    }
+
+    #[test]
+    fn new_links_are_limited_to_three_a_minute() {
+        let fetch = idle_fetch(b"", 8, StreamState::new(Arc::new(|| true)));
+        let (mut requests, mut renewals) = (0, 0);
+        let get = |_: &str, _, _| {
+            requests += 1;
+            Err::<io::Empty, _>(Refusal::DeadLink)
+        };
+        let renew = || {
+            renewals += 1;
+            Some("new".to_owned())
+        };
+        assert!(!fetch.download("old".to_owned(), get, renew, Renewals::new(NO_BACKOFF)));
+        assert_eq!((requests, renewals), (4, 3));
+        let mut limit = Renewals::new(RENEWAL_BACKOFF);
+        let start = Instant::now();
+        let allowed = [0, 1, 2, 3].map(|second| limit.allow(start + Duration::from_secs(second)));
+        assert_eq!(
+            allowed,
+            [Some(RENEWAL_BACKOFF[0]), Some(RENEWAL_BACKOFF[1]), Some(RENEWAL_BACKOFF[2]), None]
+        );
+        assert_eq!(limit.allow(start + RENEWAL_WINDOW), Some(RENEWAL_BACKOFF[2]));
+    }
+
+    #[test]
+    fn a_song_dropped_while_getting_a_new_link_asks_for_nothing_more() {
+        for cancel_while_waiting in [false, true] {
+            let state = StreamState::new(Arc::new(|| true));
+            let fetch = idle_fetch(b"", 8, state.clone());
+            let (mut requests, mut renewals) = (0, 0);
+            let get = |_: &str, _, _| {
+                requests += 1;
+                if cancel_while_waiting {
+                    state.cancelled.store(true, Relaxed);
+                }
+                Err::<io::Empty, _>(Refusal::DeadLink)
+            };
+            let renew = || {
+                renewals += 1;
+                state.cancelled.store(true, Relaxed);
+                Some("new".to_owned())
+            };
+            let slow = [Duration::from_secs(60); 3];
+            let backoff = if cancel_while_waiting { slow } else { NO_BACKOFF };
+            assert!(fetch.download("old".to_owned(), get, renew, Renewals::new(backoff)));
+            assert_eq!((requests, renewals), (1, usize::from(!cancel_while_waiting)));
+        }
+    }
+
+    #[test]
+    fn only_forbidden_and_gone_mean_a_link_is_dead() {
+        let answer = |code| refusal(ureq::Error::Status(code, ureq::Response::new(code, "Refused", "").unwrap()));
+        assert_eq!([403, 410].map(answer), [Refusal::DeadLink, Refusal::DeadLink]);
+        assert_eq!(
+            [404, 429, 500, 503]
+                .map(answer)
+                .iter()
+                .filter(|refused| **refused == Refusal::Unreachable)
+                .count(),
+            4
+        );
+    }
+
     #[test]
     fn reading_stops_with_an_error_once_the_stream_is_cancelled() {
         let state = StreamState::new(Arc::new(|| true));
@@ -2953,10 +3227,12 @@ mod tests {
         assert!(!cached(&urls, "a"));
         let stream = ytm::Stream {
             url: String::new(),
+            itag: 251,
             len: 1,
             duration_ms: 1,
             opus: true,
             gain: 1.0,
+            visitor: String::new(),
             fallback: None,
         };
         urls.lock().unwrap().insert("a".to_owned(), (Instant::now(), stream));
