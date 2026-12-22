@@ -1,12 +1,7 @@
-- Songs now run straight into the next one, so live albums and mixes play without a pause
-- Even volume turns loud songs down so they match the rest, with a switch in Settings
-- A new sleep timer in the player bar pauses the music after 15 to 60 minutes or at the end of the song
-- Playback copes better with pausing while a song loads, failed jumps, lost connections, repeated songs and a queue that runs out
-- Tubefast opens faster, and from the second start covers and the signed-out home page show at once
-- Search results appear about 0.7 seconds after your last key, Enter searches at once, and late answers no longer land on the wrong page
-- While paused, Tubefast lets go of the sound device after 10 seconds, so it stops using the processor and your Mac can sleep
-- Pages take the most vivid colour of the cover, so dark covers no longer turn everything grey
-- Lyrics are larger and easier to read, with a Follow lyrics button after you scroll
-- Home is roomier with bigger headings, the empty queue panel stays out of the way, and buttons press in when clicked
-- Fancy letters in artist names no longer show as empty boxes, and shortcut hints show the keys of your system
-- Songs no longer stop after about a minute when YouTube drops the link
+- Songs no longer stop after about a minute when YouTube drops the stream
+- Gapless playback: albums and mixes run straight into the next song
+- Even volume keeps loud songs in line, with a switch in Settings
+- A sleep timer in the player bar
+- Every page glows in the colour of the cover, and lyrics are larger
+- Covers and the home page show at once from the second start
+- No processor use while nothing plays
