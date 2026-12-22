@@ -841,7 +841,7 @@ impl Player {
             sink: None,
             chunks: Arc::new(Mutex::new(chunks)),
             wake,
-            volume: 1.0,
+            volume: if cfg!(feature = "capture") { 0.0 } else { 1.0 },
             yt,
             urls,
         }
@@ -916,6 +916,11 @@ impl Player {
     }
 
     pub fn set_volume(&mut self, volume: f32) {
+        #[cfg(feature = "capture")]
+        let volume = {
+            let _ = volume;
+            0.0
+        };
         self.volume = volume;
         if let Some(sink) = &self.sink {
             sink.set_volume(volume * volume);

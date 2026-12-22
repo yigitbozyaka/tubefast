@@ -57,6 +57,9 @@ glutin = { version = "0.32", default-features = false, features = ["egl", "wayla
 libc = "0.2"
 smithay-client-toolkit = { version = "0.20", default-features = false }
 
+[features]
+capture = []
+
 [profile.release]
 opt-level = "s"
 lto = "fat"

@@ -375,7 +375,13 @@ enum Event {
     Pressed(Action),
 }
 
+#[cfg(feature = "capture")]
+#[path = "capture.rs"]
+mod capture;
+
 pub struct App {
+    #[cfg(feature = "capture")]
+    capture: Option<capture::Capture>,
     ctx: egui::Context,
     yt: Arc<Client>,
     events: Receiver<Event>,
@@ -505,6 +511,8 @@ impl App {
         });
         let discord = saved.discord.then(|| link_discord(&sender));
         let mut app = Self {
+            #[cfg(feature = "capture")]
+            capture: capture::Capture::from_environment(),
             art: Art::new(wake::wake, yt.agent.clone()),
             ctx,
             yt,
@@ -1845,6 +1853,10 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(feature = "capture")]
+        if let Some(capture) = &mut self.capture {
+            capture.begin_update();
+        }
         wake::frame_drawn();
         #[cfg(all(unix, not(target_os = "macos")))]
         if std::mem::take(&mut self.fresh_window) {
@@ -1928,6 +1940,11 @@ impl eframe::App for App {
             self.apply(action, &mut playback);
         }
         self.sync(&mut playback);
+        #[cfg(feature = "capture")]
+        if let Some(mut capture) = self.capture.take() {
+            capture.end_update(self, ctx, &mut playback);
+            self.capture = Some(capture);
+        }
         drop(playback);
         self.look_up_covers();
         self.look_up_lyrics();
@@ -1936,6 +1953,13 @@ impl eframe::App for App {
             ctx.request_repaint_after(PROGRESS_TICK);
         }
         self.publish_presence();
+    }
+
+    #[cfg(feature = "capture")]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(capture) = &mut self.capture {
+            raw_input.events.extend(capture.take_events());
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

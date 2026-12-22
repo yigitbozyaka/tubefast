@@ -82,6 +82,11 @@ impl Art {
         }
     }
 
+    #[cfg(feature = "capture")]
+    pub fn loading(&self) -> bool {
+        self.cache.borrow().slots.values().any(|slot| matches!(slot, Slot::Loading))
+    }
+
     pub fn begin_frame(&self, ctx: &egui::Context) {
         let mut cache = self.cache.borrow_mut();
         cache.frame += 1;
