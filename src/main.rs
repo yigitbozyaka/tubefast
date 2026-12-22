@@ -46,6 +46,11 @@ pub fn milliseconds_since_start() -> f32 {
     STARTED.get().map_or(0.0, |started| started.elapsed().as_secs_f32() * 1000.0)
 }
 
+#[cfg(feature = "capture")]
+pub fn phase(name: &str) {
+    eprintln!("phase {name}: {:.0} ms", milliseconds_since_start());
+}
+
 pub fn app_id() -> &'static str {
     PROFILE.get().map_or(APP_ID, String::as_str)
 }
@@ -102,6 +107,8 @@ fn log_crashes() {
 fn main() -> eframe::Result {
     #[cfg(feature = "capture")]
     let _ = STARTED.set(std::time::Instant::now());
+    #[cfg(feature = "capture")]
+    phase("main entered");
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();
     take_profile(&mut arguments);
     log_crashes();

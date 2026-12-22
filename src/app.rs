@@ -392,6 +392,12 @@ mod capture;
 pub struct App {
     #[cfg(feature = "capture")]
     capture: Option<capture::Capture>,
+    #[cfg(feature = "capture")]
+    first_update_seen: bool,
+    #[cfg(feature = "capture")]
+    first_update_ended: bool,
+    #[cfg(feature = "capture")]
+    home_phase_seen: bool,
     ctx: egui::Context,
     yt: Arc<Client>,
     events: Receiver<Event>,
@@ -482,10 +488,16 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, query: Option<String>, autoplay: bool, updated: bool) -> Self {
+        #[cfg(feature = "capture")]
+        crate::phase("creation callback");
         ui::install(&cc.egui_ctx);
+        #[cfg(feature = "capture")]
+        crate::phase("ui::install done");
         cc.egui_ctx.options_mut(|options| options.zoom_with_keyboard = false);
         wake::point_at_window(cc.egui_ctx.clone());
         let mut saved = starting_state(cc);
+        #[cfg(feature = "capture")]
+        crate::phase("starting_state done");
         let translation_key = auth::load_translation_key().unwrap_or_default();
         let returning_user = saved.account.is_some() || !saved.pinned.is_empty() || !saved.recent.is_empty() || !saved.liked.is_empty();
         saved.sidebar.migrate(&saved.pinned, returning_user);
@@ -494,6 +506,8 @@ impl App {
         saved.ui_scale = saved.ui_scale.and_then(crate::scale::sanitized);
         let yt = Arc::new(Client::new(saved.visitor.clone()));
         yt.set_session(auth::load());
+        #[cfg(feature = "capture")]
+        crate::phase("auth::load done");
         let signed_in = yt.signed_in();
         if !signed_in {
             saved.leave_account();
@@ -513,7 +527,7 @@ impl App {
             }
         });
         player.set_volume(saved.volume);
-        let speaker = Speaker::new(&mut player);
+        let speaker = Speaker::new();
         let status = player.status();
         let playback = Playback::new(player, yt.clone(), signals.clone(), &saved);
         let playback = playback::run(playback, signaled);
@@ -526,11 +540,19 @@ impl App {
         let media = Media::new(cc, move |action| {
             let _ = signals.send(Signal::Pressed(Box::new(action)));
         });
+        #[cfg(feature = "capture")]
+        crate::phase("media done");
         let discord = saved.discord.then(|| link_discord(&sender));
         let disk = Store::open();
         let mut app = Self {
             #[cfg(feature = "capture")]
             capture: capture::Capture::from_environment(),
+            #[cfg(feature = "capture")]
+            first_update_seen: false,
+            #[cfg(feature = "capture")]
+            first_update_ended: false,
+            #[cfg(feature = "capture")]
+            home_phase_seen: false,
             art: Art::new(wake::wake, yt.agent.clone(), disk.clone()),
             ctx,
             yt,
@@ -625,13 +647,21 @@ impl App {
             }
             None => app.ensure(&Route::Home),
         }
+        #[cfg(feature = "capture")]
+        crate::phase("app built");
         app.restart_hotkeys();
+        #[cfg(feature = "capture")]
+        crate::phase("hotkeys done");
         app.restart_tray();
+        #[cfg(feature = "capture")]
+        crate::phase("tray done");
         app.load_library();
         auth::secure_session_storage();
         auth::remove_leftover_sign_in_profiles();
         app.restore_account();
         app.check_for_update(true);
+        #[cfg(feature = "capture")]
+        crate::phase("App::new end");
         app
     }
 
@@ -2019,6 +2049,10 @@ impl eframe::App for App {
         #[cfg(feature = "capture")]
         if let Some(capture) = &mut self.capture {
             capture.begin_update();
+            if !self.first_update_seen {
+                self.first_update_seen = true;
+                crate::phase("first update begins");
+            }
         }
         wake::frame_drawn();
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -2110,6 +2144,14 @@ impl eframe::App for App {
         if let Some(mut capture) = self.capture.take() {
             capture.end_update(self, ctx, &mut playback);
             self.capture = Some(capture);
+            if !self.first_update_ended {
+                self.first_update_ended = true;
+                crate::phase("first update ends");
+            }
+            if !self.home_phase_seen && !self.home_parts.is_empty() {
+                self.home_phase_seen = true;
+                crate::phase("first frame with home content");
+            }
         }
         drop(playback);
         self.look_up_covers();

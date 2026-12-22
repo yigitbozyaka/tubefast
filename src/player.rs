@@ -955,17 +955,25 @@ impl<T: Send + 'static> Probe<T> {
     }
 }
 
+struct Hosted {
+    mixer: rodio::mixer::Mixer,
+    _release: Sender<()>,
+}
+
+type Opened = (Option<Hosted>, Option<String>);
+
 pub struct Speaker {
-    stream: Option<rodio::OutputStream>,
+    stream: Option<Hosted>,
+    starting: Option<Receiver<Opened>>,
     device: Option<String>,
     device_lost: Arc<AtomicBool>,
     probe: Probe<Option<String>>,
 }
 
 pub struct Reopened {
-    stream: Option<rodio::OutputStream>,
+    stream: Option<Hosted>,
     device: Option<String>,
-    had_stream: bool,
+    report_silence: bool,
 }
 
 fn device_changed(known: &Option<String>, current: &Option<String>, lost: bool) -> bool {
@@ -974,6 +982,24 @@ fn device_changed(known: &Option<String>, current: &Option<String>, lost: bool) 
 
 fn poll_due(polled: Instant, now: Instant) -> bool {
     now.saturating_duration_since(polled) >= DEVICE_POLL
+}
+
+fn host_stream(lost: Arc<AtomicBool>, opened: Sender<Opened>) {
+    std::thread::spawn(move || {
+        let Some(stream) = open_stream(&lost) else {
+            let _ = opened.send((None, None));
+            return;
+        };
+        let (release, held) = mpsc::channel::<()>();
+        let hosted = Hosted {
+            mixer: stream.mixer().clone(),
+            _release: release,
+        };
+        let _ = opened.send((Some(hosted), default_device()));
+        crate::wake::wake();
+        let _ = held.recv();
+        drop(stream);
+    });
 }
 
 fn open_stream(lost: &Arc<AtomicBool>) -> Option<rodio::OutputStream> {
@@ -992,25 +1018,41 @@ fn open_stream(lost: &Arc<AtomicBool>) -> Option<rodio::OutputStream> {
 }
 
 impl Speaker {
-    pub fn new(player: &mut Player) -> Self {
-        let mut speaker = Self {
+    pub fn new() -> Self {
+        let device_lost = Arc::<AtomicBool>::default();
+        let (opened, starting) = mpsc::channel();
+        host_stream(device_lost.clone(), opened);
+        Self {
             stream: None,
+            starting: Some(starting),
             device: None,
-            device_lost: Arc::default(),
+            device_lost,
             probe: Probe::new(),
-        };
-        speaker.stream = open_stream(&speaker.device_lost);
-        if let Some(stream) = &speaker.stream {
-            player.connect(stream.mixer());
         }
-        speaker.device = default_device().filter(|_| speaker.stream.is_some());
-        if speaker.stream.is_none() {
-            player.fail(NO_OUTPUT);
-        }
-        speaker
     }
 
     pub fn poll_default_device(&mut self) -> Option<Reopened> {
+        if let Some(starting) = &self.starting {
+            return match starting.try_recv() {
+                Ok((stream, device)) => {
+                    self.starting = None;
+                    Some(Reopened {
+                        device: device.filter(|_| stream.is_some()),
+                        stream,
+                        report_silence: true,
+                    })
+                }
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    self.starting = None;
+                    Some(Reopened {
+                        stream: None,
+                        device: None,
+                        report_silence: true,
+                    })
+                }
+            };
+        }
         let (known, lost) = (self.device.clone(), self.device_lost.clone());
         let current = self.probe.poll(Instant::now(), move || {
             Box::new(move || {
@@ -1024,26 +1066,28 @@ impl Speaker {
         if !device_changed(&self.device, &current, self.device_lost.load(Relaxed)) {
             return None;
         }
-        let had_stream = self.stream.take().is_some();
-        let stream = open_stream(&self.device_lost);
+        let report_silence = self.stream.take().is_some();
+        let (opened, reply) = mpsc::channel();
+        host_stream(self.device_lost.clone(), opened);
+        let stream = reply.recv().ok().and_then(|(stream, _)| stream);
         let device = current.filter(|_| stream.is_some());
         Some(Reopened {
             stream,
             device,
-            had_stream,
+            report_silence,
         })
     }
 
     pub fn install(&mut self, reopened: Reopened, player: &mut Player) {
-        let paused = player.paused();
+        let paused = player.wants_paused();
         player.disconnect();
         self.stream = reopened.stream;
         self.device = reopened.device;
         if let Some(stream) = &self.stream {
-            player.connect(stream.mixer());
+            player.connect(&stream.mixer);
         }
         player.set_paused(paused);
-        if reopened.had_stream && self.stream.is_none() {
+        if reopened.report_silence && self.stream.is_none() {
             player.fail(NO_OUTPUT);
         }
     }
@@ -1085,6 +1129,7 @@ pub struct Player {
     chunks: Chunks,
     wake: Wake,
     volume: f32,
+    wanted_paused: AtomicBool,
     yt: Arc<ytm::Client>,
     urls: Urls,
 }
@@ -1107,6 +1152,7 @@ impl Player {
             chunks: Arc::new(Mutex::new(chunks)),
             wake,
             volume: if cfg!(feature = "capture") { 0.0 } else { 1.0 },
+            wanted_paused: AtomicBool::new(true),
             yt,
             urls,
         }
@@ -1171,7 +1217,12 @@ impl Player {
         let _ = self.commands.send(Cmd::Seek { ms, epoch });
     }
 
+    pub fn wants_paused(&self) -> bool {
+        self.wanted_paused.load(Relaxed)
+    }
+
     pub fn set_paused(&self, paused: bool) {
+        self.wanted_paused.store(paused, Relaxed);
         self.shared.paused.store(paused || self.sink.is_none(), Relaxed);
         if let Some(sink) = &self.sink {
             if paused { sink.pause() } else { sink.play() }
