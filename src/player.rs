@@ -859,11 +859,52 @@ fn default_device() -> Option<String> {
     rodio::cpal::default_host().default_output_device()?.name().ok()
 }
 
+struct Probe<T> {
+    pending: Option<Receiver<T>>,
+    polled: Instant,
+}
+
+impl<T: Send + 'static> Probe<T> {
+    fn new() -> Self {
+        Self {
+            pending: None,
+            polled: Instant::now(),
+        }
+    }
+
+    fn poll(&mut self, now: Instant, ask: impl FnOnce() -> Box<dyn FnOnce() -> T + Send>) -> Option<T> {
+        if let Some(pending) = &self.pending {
+            return match pending.try_recv() {
+                Ok(answer) => {
+                    self.pending = None;
+                    Some(answer)
+                }
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    self.pending = None;
+                    None
+                }
+            };
+        }
+        if !poll_due(self.polled, now) {
+            return None;
+        }
+        self.polled = now;
+        let work = ask();
+        let (reply, answer) = mpsc::channel();
+        self.pending = Some(answer);
+        std::thread::spawn(move || {
+            let _ = reply.send(work());
+        });
+        None
+    }
+}
+
 pub struct Speaker {
     stream: Option<rodio::OutputStream>,
     device: Option<String>,
     device_lost: Arc<AtomicBool>,
-    device_polled: Instant,
+    probe: Probe<Option<String>>,
 }
 
 pub struct Reopened {
@@ -901,7 +942,7 @@ impl Speaker {
             stream: None,
             device: None,
             device_lost: Arc::default(),
-            device_polled: Instant::now(),
+            probe: Probe::new(),
         };
         speaker.stream = open_stream(&speaker.device_lost);
         if let Some(stream) = &speaker.stream {
@@ -915,17 +956,22 @@ impl Speaker {
     }
 
     pub fn poll_default_device(&mut self) -> Option<Reopened> {
-        if !poll_due(self.device_polled, Instant::now()) {
-            return None;
-        }
-        self.device_polled = Instant::now();
-        let current = default_device();
+        let (known, lost) = (self.device.clone(), self.device_lost.clone());
+        let current = self.probe.poll(Instant::now(), move || {
+            Box::new(move || {
+                let current = default_device();
+                if device_changed(&known, &current, lost.load(Relaxed)) {
+                    crate::wake::wake();
+                }
+                current
+            })
+        })?;
         if !device_changed(&self.device, &current, self.device_lost.load(Relaxed)) {
             return None;
         }
         let had_stream = self.stream.take().is_some();
         let stream = open_stream(&self.device_lost);
-        let device = default_device().filter(|_| stream.is_some());
+        let device = current.filter(|_| stream.is_some());
         Some(Reopened {
             stream,
             device,
@@ -1335,6 +1381,32 @@ mod tests {
         assert!(device_changed(&speakers, &Some("Headphones".to_owned()), false));
         assert!(device_changed(&speakers, &None, false));
         let now = Instant::now();
+        let mut probe = Probe::new();
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ask = |started: &Arc<std::sync::atomic::AtomicUsize>| {
+            let started = started.clone();
+            move || -> Box<dyn FnOnce() -> u8 + Send> {
+                started.fetch_add(1, Relaxed);
+                Box::new(|| {
+                    std::thread::sleep(Duration::from_millis(30));
+                    7
+                })
+            }
+        };
+        let later = probe.polled + DEVICE_POLL;
+        assert_eq!(probe.poll(later, ask(&started)), None);
+        assert_eq!(probe.poll(later + DEVICE_POLL, ask(&started)), None);
+        assert_eq!(started.load(Relaxed), 1);
+        let mut answer = None;
+        for _ in 0..200 {
+            answer = probe.poll(later + DEVICE_POLL, ask(&started));
+            if answer.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(answer, Some(7));
+        assert_eq!(started.load(Relaxed), 1);
         assert!(!poll_due(now, now));
         assert!(poll_due(now, now + DEVICE_POLL));
     }

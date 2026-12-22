@@ -430,6 +430,50 @@ pub fn load_translation_key() -> Option<String> {
     read_session(&translation_key_file()?)
 }
 
+pub struct Saver {
+    jobs: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Saver {
+    pub fn new() -> Self {
+        let (jobs, inbox) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let worker = std::thread::spawn(move || {
+            for job in inbox {
+                job();
+            }
+        });
+        Self {
+            jobs: Some(jobs),
+            worker: Some(worker),
+        }
+    }
+
+    pub fn submit(&self, job: impl FnOnce() + Send + 'static) {
+        match &self.jobs {
+            Some(jobs) => {
+                if let Err(refused) = jobs.send(Box::new(job)) {
+                    (refused.0)();
+                }
+            }
+            None => job(),
+        }
+    }
+
+    pub fn finish(&mut self) {
+        self.jobs = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for Saver {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 pub fn forget() {
     if let Some(file) = session_file() {
         let _lock = lock_session(&file);
@@ -759,6 +803,24 @@ pub fn browser_sign_in(cancel: &AtomicBool, chosen: &Installed) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_jobs_run_in_order_and_finish_waits_for_all() {
+        let done = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut saver = Saver::new();
+        for number in 0..5 {
+            let done = done.clone();
+            saver.submit(move || {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                done.lock().unwrap().push(number);
+            });
+        }
+        saver.finish();
+        assert_eq!(*done.lock().unwrap(), vec![0, 1, 2, 3, 4]);
+        let late = done.clone();
+        saver.submit(move || late.lock().unwrap().push(9));
+        assert_eq!(done.lock().unwrap().last(), Some(&9));
+    }
 
     #[test]
     fn signs_requests_the_way_youtube_expects() {

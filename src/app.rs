@@ -9,6 +9,7 @@ use crate::library::{
 use crate::media::Media;
 use crate::playback::{self, Playback, Replaced, Signal};
 use crate::player::{Player, Speaker, Status};
+use crate::requests::{self, Ledger, SearchGate, Ticket, Typing};
 use crate::translate::{self, Failure};
 use crate::tray::{self, Closing, Tray};
 use crate::ui;
@@ -29,7 +30,7 @@ use std::time::{Duration, Instant};
 const RECENT_LIMIT: usize = 100;
 const CACHED_PAGES: usize = 24;
 const PAGES_KEPT_ON_TRIM: usize = 8;
-const SEARCH_DEBOUNCE: Duration = Duration::from_millis(350);
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
 const TRANSLATIONS_KEPT: usize = 30;
 const NOTICE_TIME: Duration = Duration::from_secs(6);
 const UPDATE_NOTICE_TIME: Duration = Duration::from_secs(20);
@@ -357,14 +358,15 @@ pub enum Action {
 }
 
 enum Event {
-    Page(Route, Result<Box<Page>, String>),
-    Part(u64, usize, Vec<Section>),
-    FullSection(Route, usize, Target, Vec<Item>),
+    Page(Route, Ticket, Result<Box<Page>, String>),
+    Part(Ticket, usize, Vec<Section>),
+    FullSection(Route, Ticket, usize, Target, Vec<Item>),
+    KeptFailed(String),
     SignedIn(Result<(Account, String), String>),
     AccountRestored(String, Result<Account, String>),
-    Library(LibraryParts),
-    Accounts(Vec<Account>),
-    Liked(Vec<Item>),
+    Library(u64, LibraryParts),
+    Accounts(u64, Vec<Account>),
+    Liked(u64, Vec<Item>),
     LikeRejected(Item, String),
     Cover(String, Option<String>),
     Release(String),
@@ -388,7 +390,10 @@ pub struct App {
     sender: Sender<Event>,
     autoplay: Option<String>,
     home_parts: Vec<(usize, Vec<Section>)>,
-    home_load: u64,
+    ledger: Ledger<Route>,
+    searches: SearchGate<Route>,
+    pub stale_results: Option<Route>,
+    saver: auth::Saver,
     geometry: Option<String>,
     cancel_sign_in: Arc<AtomicBool>,
     restoring_account: bool,
@@ -520,7 +525,10 @@ impl App {
             sender,
             autoplay: query.clone().filter(|_| autoplay),
             home_parts: Vec::new(),
-            home_load: 0,
+            ledger: Ledger::new(),
+            searches: SearchGate::new(),
+            stale_results: None,
+            saver: auth::Saver::new(),
             geometry: cc.storage.and_then(|storage| storage.get_string(WINDOW_KEY)),
             cancel_sign_in: Arc::default(),
             restoring_account: false,
@@ -757,9 +765,10 @@ impl App {
 
     fn load_library(&self) {
         if self.yt.signed_in() {
-            self.background(|yt| yt.library().ok().map(Event::Library));
-            self.background(|yt| yt.liked().ok().map(Event::Liked));
-            self.background(|yt| yt.accounts().ok().map(Event::Accounts));
+            let session = self.ledger.session();
+            self.background(move |yt| yt.library().ok().map(|parts| Event::Library(session, parts)));
+            self.background(move |yt| yt.liked().ok().map(|items| Event::Liked(session, items)));
+            self.background(move |yt| yt.accounts().ok().map(|accounts| Event::Accounts(session, accounts)));
         }
     }
 
@@ -776,6 +785,10 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        self.ledger.start_over();
+        self.searches.drop_waiting();
+        self.fetching_all.clear();
+        self.stale_results = None;
         self.pages.clear();
         self.library.clear();
         self.library_loaded.clear();
@@ -810,7 +823,7 @@ impl App {
     }
 
     fn sign_out(&mut self) {
-        auth::forget();
+        self.saver.submit(auth::forget);
         self.leave_session();
     }
 
@@ -936,9 +949,33 @@ impl App {
         }
         if self.pages.len() >= CACHED_PAGES {
             let kept = &self.history[self.history.len().saturating_sub(PAGES_KEPT_ON_TRIM)..];
-            self.pages.retain(|cached, _| kept.contains(cached));
+            let evicted: Vec<Route> = self.pages.keys().filter(|cached| !kept.contains(cached)).cloned().collect();
+            for gone in &evicted {
+                self.pages.remove(gone);
+                self.ledger.forget(gone);
+                self.searches.withdraw(gone);
+            }
         }
         self.pages.insert(route.clone(), Load::Loading);
+        if *route == Route::Home {
+            self.home_parts.clear();
+        }
+        self.ledger.begin(route.clone());
+        if matches!(route, Route::Search(_)) {
+            let (start, displaced) = self.searches.admit(route.clone());
+            if let Some(displaced) = displaced {
+                self.pages.remove(&displaced);
+                self.ledger.forget(&displaced);
+            }
+            if !start {
+                return;
+            }
+        }
+        self.start_load(route);
+    }
+
+    fn start_load(&mut self, route: &Route) {
+        let Some(ticket) = self.ledger.current(route) else { return };
         let mut seeds: Vec<Item> = Vec::new();
         let wanted = if self.yt.signed_in() { 0 } else { HOME_SEEDS };
         for item in self.saved.recent.iter().chain(&self.saved.liked) {
@@ -946,27 +983,23 @@ impl App {
                 seeds.push(item.clone());
             }
         }
-        if *route == Route::Home {
-            self.home_load += 1;
-            self.home_parts.clear();
-        }
-        let load = self.home_load;
         let (yt, sender, route) = (self.yt.clone(), self.sender.clone(), route.clone());
         std::thread::spawn(move || {
             let emit = |order: usize, sections: Vec<Section>| {
-                let _ = sender.send(Event::Part(load, order, sections));
+                let _ = sender.send(Event::Part(ticket, order, sections));
                 wake::wake();
             };
             let result = match &route {
                 Route::Home => yt.home(&seeds, &emit).map(|()| Page::default()),
-                Route::Search(query) => yt.search(query),
+                Route::Search(query) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| yt.search(query)))
+                    .unwrap_or_else(|_| Err("The search stopped unexpectedly.".to_owned())),
                 Route::Browse(id) => yt.browse(id, &|page| {
-                    let _ = sender.send(Event::Page(route.clone(), Ok(Box::new(page.clone()))));
+                    let _ = sender.send(Event::Page(route.clone(), ticket, Ok(Box::new(page.clone()))));
                     wake::wake();
                 }),
                 Route::Library | Route::Liked | Route::Recent | Route::Settings => return,
             };
-            let _ = sender.send(Event::Page(route, result.map(Box::new)));
+            let _ = sender.send(Event::Page(route, ticket, result.map(Box::new)));
             wake::wake();
         });
     }
@@ -976,8 +1009,12 @@ impl App {
             return;
         }
         if matches!((self.route(), &route), (Route::Search(_), Route::Search(_))) {
+            let leaving = self.route().clone();
+            let has_results = matches!(self.pages.get(&leaving), Some(Load::Ready(_)));
+            self.stale_results = requests::dimmed_results(&leaving, has_results, self.stale_results.take());
             self.history[self.at] = route;
         } else {
+            self.stale_results = None;
             self.history.truncate(self.at + 1);
             self.history.push(route);
             self.at += 1;
@@ -987,6 +1024,7 @@ impl App {
 
     fn step(&mut self, at: usize) {
         self.at = at;
+        self.stale_results = None;
         let route = self.route().clone();
         if let Route::Search(query) = &route {
             self.query = query.clone();
@@ -1051,38 +1089,33 @@ impl App {
     fn drain(&mut self, playback: &mut Playback) -> Option<Duration> {
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::Part(load, order, sections) if load == self.home_load => {
+                Event::Part(ticket, order, sections) if self.ledger.is_current(&Route::Home, ticket) => {
                     self.home_parts.push((order, sections));
                     self.home_parts.sort_by_key(|(order, _)| *order);
                     self.pages.insert(Route::Home, Load::Ready(Box::new(self.home_page(true))));
                 }
                 Event::Part(..) => {}
-                Event::FullSection(route, at, target, items) => {
-                    if let Some(Load::Ready(page)) = self.pages.get_mut(&route) {
+                Event::FullSection(route, ticket, at, target, items) => {
+                    if self.ledger.is_current(&route, ticket)
+                        && let Some(Load::Ready(page)) = self.pages.get_mut(&route)
+                    {
                         settle_section(page, at, &target, items);
                     }
                     self.fetching_all.remove(&(route, at));
                 }
-                Event::Page(Route::Home, result) => {
-                    let page = self.home_page(false);
-                    let load = match result {
-                        Err(message) if page.sections.is_empty() => Load::Failed(message),
-                        _ => Load::Ready(Box::new(page)),
-                    };
-                    self.pages.insert(Route::Home, load);
-                }
-                Event::Page(route, Ok(page)) => {
-                    let wanted = matches!(&route, Route::Search(query) if self.autoplay.as_ref() == Some(query));
-                    let first = page.songs().into_iter().next().filter(|_| wanted);
-                    self.grow_queue(&route, &page, playback);
-                    self.pages.insert(route, Load::Ready(page));
-                    if let Some(song) = first {
-                        self.autoplay = None;
-                        self.play(playback, vec![song], 0);
+                Event::Page(route, ticket, result) => {
+                    if matches!(route, Route::Search(_))
+                        && let Some(next) = self.searches.finished()
+                    {
+                        self.start_load(&next);
+                    }
+                    if self.ledger.is_current(&route, ticket) {
+                        self.settle_page(route, result, playback);
                     }
                 }
-                Event::Page(route, Err(message)) => drop(self.pages.insert(route, Load::Failed(message))),
-                Event::Library(parts) => {
+                Event::KeptFailed(message) => self.notify(message),
+                Event::Library(session, _) if !self.ledger.in_session(session) => {}
+                Event::Library(_, parts) => {
                     for (source, items) in &parts {
                         if items.is_some() && !self.library_loaded.contains(source) {
                             self.library_loaded.push(*source);
@@ -1094,13 +1127,15 @@ impl App {
                         .reconcile(&self.saved.pinned, &self.library, &self.library_loaded);
                     self.rebuild_catalog();
                 }
-                Event::Accounts(accounts) if self.yt.signed_in() => self.accounts = accounts,
-                Event::Accounts(_) => {}
-                Event::Liked(items) if self.yt.signed_in() => {
+                Event::Accounts(session, accounts) if self.yt.signed_in() && self.ledger.in_session(session) => {
+                    self.accounts = accounts;
+                }
+                Event::Accounts(..) => {}
+                Event::Liked(session, items) if self.yt.signed_in() && self.ledger.in_session(session) => {
                     let shown = std::mem::replace(&mut self.saved.liked, items);
                     self.saved.signed_out_liked.get_or_insert(shown);
                 }
-                Event::Liked(_) => {}
+                Event::Liked(..) => {}
                 Event::LikeRejected(item, message) => {
                     if self.yt.signed_in() {
                         toggle(&mut self.saved.liked, item);
@@ -1117,9 +1152,13 @@ impl App {
                     }
                 }
                 Event::SignedIn(Ok((account, cookie))) if self.sign_in.is_some() => {
-                    if let Err(message) = auth::store(&cookie) {
-                        self.notify(message);
-                    }
+                    let sender = self.sender.clone();
+                    self.saver.submit(move || {
+                        if let Err(message) = auth::store(&cookie) {
+                            let _ = sender.send(Event::KeptFailed(message));
+                            wake::wake();
+                        }
+                    });
                     self.saved.account = Some(account);
                     self.sign_in = None;
                     self.refresh();
@@ -1192,20 +1231,22 @@ impl App {
             }
         }
         if let Some(rejected) = self.yt.take_expired() {
-            auth::forget_if_stored(&rejected);
+            self.saver.submit(move || auth::forget_if_stored(&rejected));
             self.leave_session();
             self.notify("Your YouTube session ended. Sign in again.");
         }
         let mut repaint_after = None;
         if let Some(typed) = self.typed {
-            if typed.elapsed() >= SEARCH_DEBOUNCE {
-                self.typed = None;
-                let query = self.query.trim().to_owned();
-                if !query.is_empty() {
-                    self.go(Route::Search(query));
+            match requests::typing_state(Some(typed), Instant::now(), SEARCH_DEBOUNCE) {
+                Typing::Search => {
+                    self.typed = None;
+                    let query = self.query.trim().to_owned();
+                    if !query.is_empty() {
+                        self.go(Route::Search(query));
+                    }
                 }
-            } else {
-                repaint_after = Some(SEARCH_DEBOUNCE - typed.elapsed());
+                Typing::Wait(left) => repaint_after = Some(left),
+                Typing::Idle => {}
             }
         }
         if let Some(notice) = &self.notice {
@@ -1218,6 +1259,37 @@ impl App {
             }
         }
         repaint_after
+    }
+
+    fn settle_page(&mut self, route: Route, result: Result<Box<Page>, String>, playback: &mut Playback) {
+        let current = route == *self.route();
+        match (&route, result) {
+            (Route::Home, result) => {
+                let page = self.home_page(false);
+                let load = match result {
+                    Err(message) if page.sections.is_empty() => Load::Failed(message),
+                    _ => Load::Ready(Box::new(page)),
+                };
+                self.pages.insert(Route::Home, load);
+            }
+            (_, Ok(page)) => {
+                let wanted = matches!(&route, Route::Search(query) if self.autoplay.as_ref() == Some(query));
+                let first = page.songs().into_iter().next().filter(|_| wanted);
+                self.grow_queue(&route, &page, playback);
+                self.pages.insert(route, Load::Ready(page));
+                if let Some(song) = first {
+                    self.autoplay = None;
+                    self.play(playback, vec![song], 0);
+                }
+            }
+            (_, Err(message)) => match self.pages.get_mut(&route) {
+                Some(Load::Ready(page)) => page.partial = false,
+                _ => drop(self.pages.insert(route, Load::Failed(message))),
+            },
+        }
+        if current {
+            self.stale_results = None;
+        }
     }
 
     fn restart_hotkeys(&mut self) {
@@ -1370,11 +1442,12 @@ impl App {
                     _ => None,
                 };
                 if let Some(target) = target
+                    && let Some(ticket) = self.ledger.current(&route)
                     && self.fetching_all.insert((route.clone(), at))
                 {
                     self.background(move |yt| {
                         let items = yt.full_section(&target).unwrap_or_default();
-                        Some(Event::FullSection(route, at, target, items))
+                        Some(Event::FullSection(route, ticket, at, target, items))
                     });
                 }
             }
@@ -1739,13 +1812,15 @@ impl App {
             Action::TranslationKeyKept => {
                 let key = self.translation_draft.trim().to_owned();
                 if key != self.translation_key {
-                    match auth::store_translation_key(&key) {
-                        Ok(()) => {
-                            self.translation_key = key;
-                            self.translation = None;
+                    let (kept, sender) = (key.clone(), self.sender.clone());
+                    self.saver.submit(move || {
+                        if let Err(message) = auth::store_translation_key(&kept) {
+                            let _ = sender.send(Event::KeptFailed(message));
+                            wake::wake();
                         }
-                        Err(reason) => self.offer(reason, None, NOTICE_TIME),
-                    }
+                    });
+                    self.translation_key = key;
+                    self.translation = None;
                 }
             }
             Action::ShowLyrics(open) => {
@@ -1969,6 +2044,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.saver.finish();
         tray::release_activation();
         #[cfg(all(unix, not(target_os = "macos")))]
         if self.parking {

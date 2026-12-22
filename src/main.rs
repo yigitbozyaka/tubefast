@@ -14,6 +14,7 @@ mod overlay_wayland;
 mod parked;
 mod playback;
 mod player;
+mod requests;
 mod romanize;
 mod scale;
 mod translate;

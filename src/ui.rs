@@ -28,6 +28,7 @@ use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+const DIMMED_RESULTS: f32 = 0.45;
 const BASE: Color32 = rgb(0x0E0F12);
 const PANEL: Color32 = rgb(0x0A0B0D);
 const RAISED: Color32 = rgb(0x1A1B20);
@@ -2035,7 +2036,19 @@ fn content(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
     topbar(app, ui, out);
 
     let loading = matches!(app.pages.get(&route), Some(Load::Loading));
-    let shown = entrance(ui, Id::new((&route, loading)));
+    let dimmed = match &route {
+        Route::Search(_) if loading => app
+            .stale_results
+            .clone()
+            .filter(|earlier| matches!(app.pages.get(earlier), Some(Load::Ready(_)))),
+        _ => None,
+    };
+    let scene = if matches!(route, Route::Search(_)) && (dimmed.is_some() || !loading) {
+        Id::new("search-results")
+    } else {
+        Id::new((&route, loading))
+    };
+    let shown = entrance(ui, scene);
     let headline = match (&route, app.pages.get(&route)) {
         (Route::Liked, _) => Some(("Liked songs".to_owned(), !app.saved.liked.is_empty())),
         (Route::Recent, _) => Some(("Recently played".to_owned(), !app.saved.recent.is_empty())),
@@ -2093,6 +2106,15 @@ fn content(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
                     );
                 }
                 Route::Settings => settings(ui, app, cx.out),
+                Route::Search(_) if dimmed.is_some() => {
+                    let earlier = dimmed.as_ref().unwrap_or(&route);
+                    let query = match earlier {
+                        Route::Search(query) => Some(query.as_str()),
+                        _ => None,
+                    };
+                    ui.set_opacity(shown * DIMMED_RESULTS);
+                    page(ui, &mut cx, app.pages.get(earlier), &app.saved.pinned, &app.saved.sidebar, query);
+                }
                 Route::Search(query) => page(
                     ui,
                     &mut cx,

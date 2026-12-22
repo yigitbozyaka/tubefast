@@ -2,3 +2,5 @@
 - Jumping to a position in a song that fails now reopens the song there instead of going silent
 - After a lost connection, playback resumes without repeating the last half second
 - Songs that appear twice in a queue play the one you clicked, and the next song is prepared after every queue change
+- Search answers in about 200 ms after you stop typing, Enter searches at once, and the previous results stay on screen, dimmed, while new ones load
+- Late answers from before a refresh, sign-out or account switch can no longer show up on the wrong page
