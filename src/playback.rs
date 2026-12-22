@@ -120,8 +120,13 @@ pub struct Playback {
     unshuffled_at: Option<usize>,
     version: u64,
     sleep: Sleep,
+    radio: fn(&Client, &str) -> Option<Vec<Item>>,
     yt: Arc<Client>,
     signals: Sender<Signal>,
+}
+
+fn youtube_radio(yt: &Client, seed: &str) -> Option<Vec<Item>> {
+    yt.radio(seed).ok()
 }
 
 pub fn run(playback: Playback, signals: Receiver<Signal>) -> Arc<Mutex<Playback>> {
@@ -170,6 +175,7 @@ impl Playback {
             unshuffled_at: None,
             version: 0,
             sleep: Sleep::Off,
+            radio: youtube_radio,
             yt,
             signals,
         }
@@ -180,24 +186,28 @@ impl Playback {
     }
 
     pub fn set_sleep(&mut self, choice: SleepChoice) {
+        self.settle();
         self.stop_fade();
         self.sleep = match choice {
             SleepChoice::Minutes(minutes) => Sleep::After(Instant::now() + MINUTE * minutes as u32),
             SleepChoice::EndOfSong => Sleep::EndOfSong,
             SleepChoice::Off => Sleep::Off,
         };
+        self.preload_next();
         let _ = self.signals.send(Signal::Changed);
     }
 
     fn tick_sleep(&mut self, now: Instant) {
         match self.sleep {
             Sleep::After(at) if at <= now => {
+                self.settle();
                 if self.playing() {
                     self.player.fade_out(SLEEP_FADE);
                     self.sleep = Sleep::Fading(now + SLEEP_FADE);
                 } else {
                     self.sleep = Sleep::Off;
                 }
+                self.preload_next();
             }
             Sleep::Fading(at) if at <= now => self.finish_sleep(),
             _ => {}
@@ -208,16 +218,19 @@ impl Playback {
         self.sleep = Sleep::Off;
         self.player.set_paused(true);
         self.player.restore_level();
+        self.preload_next();
     }
 
     fn stop_fade(&mut self) {
         if matches!(self.sleep, Sleep::Fading(_)) {
             self.sleep = Sleep::Off;
             self.player.restore_level();
+            self.preload_next();
         }
     }
 
     pub fn jump(&mut self, index: usize) {
+        self.settle();
         self.stop_fade();
         self.play_index(index);
     }
@@ -284,9 +297,30 @@ impl Playback {
         self.current.is_some() && !self.player.paused()
     }
 
+    fn adopt(&mut self, index: usize) {
+        if self.repeat != Repeat::One {
+            self.commit_track(index);
+        }
+    }
+
+    fn reconcile(&mut self) {
+        if let Some(index) = self.player.take_committed() {
+            self.adopt(index);
+            self.preload_next();
+        }
+    }
+
+    fn settle(&mut self) {
+        if let Some(index) = self.player.withdraw_next() {
+            self.adopt(index);
+        }
+    }
+
     fn follow_player(&mut self) {
         self.player.service();
-        if let Some(error) = self.player.take_error() {
+        let error = self.player.take_error();
+        self.reconcile();
+        if let Some(error) = error {
             let backwards = self.backwards;
             let next = if error.unavailable {
                 self.current.and_then(|current| {
@@ -308,7 +342,9 @@ impl Playback {
         } else if !self.player.loading() && !self.player.failed() {
             self.unavailable.clear();
         }
-        if self.player.take_ended() {
+        let ended = self.player.take_ended();
+        self.reconcile();
+        if ended {
             if self.sleep == Sleep::EndOfSong {
                 match self.successor() {
                     Some(next) => self.play_index(next),
@@ -327,6 +363,11 @@ impl Playback {
     }
 
     pub fn press(&mut self, action: Action) {
+        self.reconcile();
+        let skipping = matches!(action, Action::Next | Action::Previous);
+        if skipping {
+            self.settle();
+        }
         if !matches!(action, Action::Volume(_)) {
             self.stop_fade();
         }
@@ -346,9 +387,13 @@ impl Playback {
             Action::Volume(volume) => self.player.set_volume(volume.clamp(0.0, 1.0)),
             _ => {}
         }
+        if skipping {
+            self.preload_next();
+        }
     }
 
     pub fn play(&mut self, items: Vec<Item>, index: usize) -> Option<Replaced> {
+        self.settle();
         self.stop_fade();
         self.unavailable.clear();
         let mut at = selected_song(&items, index);
@@ -379,8 +424,8 @@ impl Playback {
     pub fn play_index(&mut self, index: usize) {
         if let Some(item) = self.commit_track(index) {
             self.player.load(&item.video_id);
-            self.preload_next();
         }
+        self.preload_next();
     }
 
     fn commit_track(&mut self, index: usize) -> Option<Item> {
@@ -403,9 +448,9 @@ impl Playback {
         self.changed();
         if index + RADIO_MARGIN >= self.queue.len() && self.radio_seed != item.video_id {
             self.radio_seed = item.video_id.clone();
-            let (yt, signals, seed) = (self.yt.clone(), self.signals.clone(), item.video_id.clone());
+            let (yt, signals, seed, radio) = (self.yt.clone(), self.signals.clone(), item.video_id.clone(), self.radio);
             std::thread::spawn(move || {
-                if let Ok(items) = yt.radio(&seed) {
+                if let Some(items) = radio(&yt, &seed) {
                     let _ = signals.send(Signal::Radio(seed, items));
                 }
             });
@@ -418,6 +463,7 @@ impl Playback {
         if seed != self.radio_seed {
             return;
         }
+        self.settle();
         for item in items {
             if !self.queue.iter().any(|queued| queued.video_id == item.video_id) {
                 if !self.unshuffled.is_empty() {
@@ -479,6 +525,7 @@ impl Playback {
     }
 
     pub fn play_next(&mut self, item: Item) {
+        self.settle();
         let at = self.current.map_or(0, |current| current + 1).min(self.queue.len());
         self.curated = true;
         if !self.unshuffled.is_empty() {
@@ -496,6 +543,7 @@ impl Playback {
     }
 
     pub fn enqueue(&mut self, item: Item) {
+        self.settle();
         self.curated = true;
         if !self.unshuffled.is_empty() {
             self.unshuffled.push(item.clone());
@@ -508,6 +556,7 @@ impl Playback {
     }
 
     pub fn remove(&mut self, index: usize) {
+        self.settle();
         if index < self.queue.len() && self.current != Some(index) {
             let removed = self.queue.remove(index);
             if let Some(at) = self.unshuffled.iter().position(|song| song.video_id == removed.video_id) {
@@ -516,12 +565,14 @@ impl Playback {
             if let Some(current) = self.current.as_mut().filter(|current| index < **current) {
                 *current -= 1;
             }
-            self.edited();
+            self.changed();
         }
+        self.preload_next();
     }
 
     pub fn extend(&mut self, fresh: impl IntoIterator<Item = Item>) {
         let fresh: Vec<Item> = fresh.into_iter().collect();
+        self.settle();
         if !self.unshuffled.is_empty() {
             self.unshuffled.extend(fresh.iter().cloned());
         }
@@ -534,6 +585,7 @@ impl Playback {
     }
 
     pub fn restore(&mut self, (queue, current, position, unshuffled): Replaced) {
+        self.settle();
         self.queue = queue;
         self.unshuffled = match (self.shuffle, unshuffled.is_empty()) {
             (false, _) => Vec::new(),
@@ -549,6 +601,7 @@ impl Playback {
     }
 
     pub fn toggle_shuffle(&mut self) {
+        self.settle();
         self.shuffle ^= true;
         if self.shuffle {
             self.unshuffled = self.queue.clone();
@@ -580,15 +633,20 @@ impl Playback {
     }
 
     fn preload_next(&self) {
-        let Some(current) = self.current else { return };
-        if let Some(next) = automatic_successor(self.queue.len(), current, self.repeat).filter(|next| *next != current)
-            && let Some(item) = self.queue.get(next)
-        {
-            self.player.preload(&item.video_id);
-        }
+        let successor = self.current.and_then(|current| {
+            let next = automatic_successor(self.queue.len(), current, self.repeat)?;
+            let item = self.queue.get(next)?;
+            if next != current {
+                self.player.preload(&item.video_id);
+            }
+            Some((item.video_id.as_str(), next))
+        });
+        let stopping_here = matches!(self.sleep, Sleep::EndOfSong | Sleep::Fading(_));
+        self.player.plan_next(successor.filter(|_| !stopping_here));
     }
 
     pub fn cycle_repeat(&mut self) {
+        self.settle();
         self.repeat = match self.repeat {
             Repeat::Off => Repeat::All,
             Repeat::All => Repeat::One,
@@ -598,11 +656,13 @@ impl Playback {
     }
 
     pub fn reorder(&mut self, from: usize, gap: usize) {
+        self.settle();
         let upcoming = self.current.map_or(0, |current| current + 1);
         if reorder(&mut self.queue, upcoming, from, gap) {
             self.curated = true;
-            self.edited();
+            self.changed();
         }
+        self.preload_next();
     }
 }
 
@@ -728,6 +788,338 @@ mod tests {
         Item {
             video_id: id.to_owned(),
             ..Item::default()
+        }
+    }
+
+    use crate::player::fake::{LEAD, Listener, Shelf, Song, player, until};
+
+    struct Rig {
+        playback: Playback,
+        listener: Listener,
+        shelf: Arc<Shelf>,
+        signals: mpsc::Receiver<Signal>,
+    }
+
+    const SONGS: &str = "abcd";
+    const LENGTH: usize = 1100;
+
+    fn ramp_of(id: char) -> Song {
+        let number = SONGS.find(id).unwrap() as u32 + 1;
+        Song::ramp(number, if id == 'a' { 400 } else { LENGTH })
+    }
+
+    fn no_radio(_: &Client, _: &str) -> Option<Vec<Item>> {
+        None
+    }
+
+    fn rig(queue: &str, current: usize, repeat: Repeat) -> Rig {
+        let catalogue: Vec<(String, Song)> = SONGS.chars().map(|id| (id.to_string(), ramp_of(id))).collect();
+        let shelf = Shelf::with(&catalogue.iter().map(|(id, song)| (id.as_str(), *song)).collect::<Vec<_>>());
+        let (signals, inbox) = mpsc::channel();
+        let wake = signals.clone();
+        let player = player(&shelf, move || {
+            let _ = wake.send(Signal::Changed);
+        });
+        let listener = Listener::of(&player);
+        let saved = Saved {
+            queue: songs(queue),
+            current: Some(current),
+            repeat,
+            ..Saved::default()
+        };
+        let mut playback = Playback::new(player, Arc::new(Client::new(String::new())), signals, &saved);
+        playback.radio = no_radio;
+        playback.play_index(current);
+        Rig {
+            playback,
+            listener,
+            shelf,
+            signals: inbox,
+        }
+    }
+
+    fn song_of(sample: f32) -> Option<char> {
+        (sample > 0.0).then(|| SONGS.chars().nth((sample as usize - 1) / 100_000 - 1).unwrap())
+    }
+
+    fn heard_songs(samples: &[f32]) -> String {
+        let mut heard: Vec<char> = samples.iter().filter_map(|sample| song_of(*sample)).collect();
+        heard.dedup();
+        heard.into_iter().collect()
+    }
+
+    fn through_the_boundary(rig: &mut Rig) -> (char, Vec<f32>) {
+        rig.listener.prepared();
+        let heard = rig.listener.hear(LEAD + 800 + 40);
+        let next = song_of(heard[LEAD + 800]).expect("the next song follows without silence");
+        assert_eq!(heard[LEAD + 800..], ramp_of(next).samples()[..40]);
+        rig.playback.follow_player();
+        (next, heard)
+    }
+
+    #[test]
+    fn gapless_handoff_continues_behind_the_prefix_and_is_recorded_once() {
+        let mut rig = rig("abc", 0, Repeat::Off);
+        rig.listener.prepared();
+        assert_eq!(order(&rig.playback.take_started()), "a");
+        let version = rig.playback.version();
+        let first = rig.listener.hear(LEAD + 800 + 600);
+        rig.listener.decoded();
+        rig.playback.follow_player();
+        rig.playback.follow_player();
+        assert_eq!(rig.playback.current(), Some(1));
+        assert_eq!(rig.playback.version(), version + 1);
+        assert_eq!(order(&rig.playback.take_started()), "b");
+        assert_eq!(rig.listener.planned(), Some(2));
+        assert_eq!(rig.playback.player.status().duration_ms(), 1100);
+        assert!(!rig.playback.player.loading() && !rig.playback.player.failed());
+        let rest = rig.listener.hear(2 * LENGTH - 600);
+        assert_eq!([&first[LEAD + 800..], &rest[..]].concat(), ramp_of('b').samples());
+        assert_eq!((rig.shelf.opens("a"), rig.shelf.opens("b")), (1, 1));
+    }
+
+    #[test]
+    fn gapless_a_seek_next_or_replacement_at_the_end_never_promotes_the_old_candidate() {
+        let mut seeking = rig("ab", 0, Repeat::Off);
+        seeking.listener.prepared();
+        seeking.listener.hear(LEAD + 799);
+        seeking.playback.press(Action::Seek(200));
+        assert!(!seeking.listener.has_candidate());
+        seeking.listener.prepared();
+        let after = seeking.listener.hear(1 + LEAD + 400 + 40);
+        assert_eq!(heard_songs(&after), "ab");
+        let resumed = after.iter().position(|sample| *sample == ramp_of('a').samples()[400]);
+        let resumed = resumed.expect("the song goes on from the target");
+        assert_eq!(after[resumed..resumed + 400], ramp_of('a').samples()[400..]);
+        assert_eq!(seeking.shelf.opens("b"), 2);
+
+        let mut skipping = rig("ab", 0, Repeat::Off);
+        skipping.listener.prepared();
+        skipping.listener.hear(LEAD + 799);
+        skipping.playback.press(Action::Next);
+        assert_eq!(skipping.listener.committed(), None);
+        skipping.listener.decoded();
+        let after = skipping.listener.hear(1 + LEAD + 40);
+        let start = after.iter().position(|sample| song_of(*sample) == Some('b')).unwrap();
+        assert_eq!(after[start..start + 8], ramp_of('b').samples()[..8]);
+        skipping.playback.follow_player();
+        assert_eq!(playing(&skipping.playback), "b");
+        assert_eq!(order(&skipping.playback.take_started()), "ab");
+
+        let mut replacing = rig("ab", 0, Repeat::Off);
+        replacing.listener.prepared();
+        replacing.listener.hear(LEAD + 799);
+        replacing.playback.play(songs("cd"), 0);
+        replacing.listener.decoded();
+        let after = replacing.listener.hear(1 + LEAD + 40);
+        assert!(!heard_songs(&after).contains('b'));
+        assert_eq!(heard_songs(&after[1..]), "c");
+        assert_eq!(playing(&replacing.playback), "c");
+
+        let mut late = rig("abc", 0, Repeat::Off);
+        late.listener.prepared();
+        late.listener.hear(LEAD + 800);
+        assert_eq!(late.listener.committed(), Some(1));
+        late.playback.press(Action::Next);
+        assert_eq!(playing(&late.playback), "c");
+        assert_eq!(order(&late.playback.take_started()), "abc");
+    }
+
+    #[test]
+    fn gapless_queue_edits_hand_off_to_the_song_that_is_next_now() {
+        type Edit = fn(&mut Playback);
+        let cases: [(&str, Repeat, Edit, char); 6] = [
+            ("abc", Repeat::Off, |playback| playback.play_next(song("d")), 'd'),
+            ("abc", Repeat::Off, |playback| playback.remove(1), 'c'),
+            ("abc", Repeat::Off, |playback| playback.reorder(2, 1), 'c'),
+            ("a", Repeat::Off, |playback| playback.enqueue(song("b")), 'b'),
+            (
+                "a",
+                Repeat::Off,
+                |playback| {
+                    playback.radio_seed = "a".to_owned();
+                    playback.add_radio("a", songs("c"));
+                },
+                'c',
+            ),
+            ("ab", Repeat::One, |playback| playback.cycle_repeat(), 'b'),
+        ];
+        for (queue, repeat, edit, expected) in cases {
+            let mut rig = rig(queue, 0, repeat);
+            rig.listener.decoded();
+            edit(&mut rig.playback);
+            let (next, _) = through_the_boundary(&mut rig);
+            assert_eq!(next, expected);
+            assert_eq!(playing(&rig.playback), expected.to_string());
+            assert_eq!(rig.shelf.opens(&expected.to_string()), 1);
+        }
+
+        let mut shuffled = rig("abcd", 0, Repeat::Off);
+        shuffled.listener.prepared();
+        shuffled.playback.toggle_shuffle();
+        let expected = shuffled.playback.queue()[1].video_id.clone();
+        let (next, _) = through_the_boundary(&mut shuffled);
+        assert_eq!(next.to_string(), expected);
+        assert_eq!(
+            (shuffled.playback.current(), playing(&shuffled.playback)),
+            (Some(1), expected.as_str())
+        );
+
+        let mut repeated = rig("abac", 1, Repeat::Off);
+        repeated.listener.prepared();
+        repeated.listener.hear(LEAD + 2 * LENGTH + 40);
+        repeated.playback.follow_player();
+        assert_eq!((repeated.playback.current(), playing(&repeated.playback)), (Some(2), "a"));
+        assert_eq!(order(repeated.playback.queue()), "abac");
+    }
+
+    #[test]
+    fn gapless_repeat_the_queue_end_and_the_sleep_timer_work_with_no_window() {
+        let mut once = rig("a", 0, Repeat::One);
+        once.playback.take_started();
+        let playback = run(once.playback, once.signals);
+        for round in 0..2 {
+            once.listener.prepared();
+            let lead = if round == 0 { LEAD } else { 0 };
+            let heard = once.listener.hear(lead + 800);
+            assert_eq!(heard[lead..], ramp_of('a').samples());
+            until("the repeat is taken in", || once.listener.planned() == Some(0));
+        }
+        assert_eq!(playback.lock().unwrap().current(), Some(0));
+        assert!(playback.lock().unwrap().take_started().is_empty());
+        until("each repeat was prepared once", || once.shelf.opens("a") == 4);
+
+        let mut wrapping = rig("ab", 1, Repeat::All);
+        wrapping.playback.queue = songs("ba");
+        wrapping.playback.play_index(1);
+        let playback = run(wrapping.playback, wrapping.signals);
+        wrapping.listener.prepared();
+        let heard = wrapping.listener.hear(LEAD + 800 + 40);
+        assert_eq!(heard_songs(&heard), "ab");
+        until("the queue wraps", || playback.lock().unwrap().current() == Some(0));
+        assert_eq!(playing(&playback.lock().unwrap()), "b");
+
+        let mut last = rig("a", 0, Repeat::Off);
+        last.playback.player.pretend_to_play();
+        let playback = run(last.playback, last.signals);
+        last.listener.decoded();
+        assert!(!last.listener.has_candidate());
+        let heard = last.listener.hear(LEAD + 800 + LEAD);
+        assert!(heard[LEAD + 800..].iter().all(|sample| *sample == 0.0));
+        until("the last song stops", || playback.lock().unwrap().player.paused());
+        assert_eq!(playback.lock().unwrap().current(), Some(0));
+        assert_eq!(last.listener.committed(), None);
+
+        let mut asleep = rig("ab", 0, Repeat::Off);
+        asleep.listener.prepared();
+        asleep.playback.player.pretend_to_play();
+        asleep.playback.set_sleep(SleepChoice::EndOfSong);
+        assert!(!asleep.listener.has_candidate());
+        let playback = run(asleep.playback, asleep.signals);
+        let heard = asleep.listener.hear(LEAD + 800);
+        assert_eq!(heard_songs(&heard), "a");
+        assert_eq!(asleep.listener.committed(), None);
+        assert!(asleep.listener.hear(LEAD - 1).iter().all(|sample| *sample == 0.0));
+        until("the timer stops on the next song", || {
+            let playback = playback.lock().unwrap();
+            playback.sleep() == Sleep::Off && playback.current() == Some(1) && playback.player.paused()
+        });
+        until("the next song is loaded the normal way", || asleep.shelf.opens("b") == 2);
+
+        let mut fading = rig("ab", 0, Repeat::Off);
+        fading.listener.prepared();
+        fading.playback.player.pretend_to_play();
+        fading.playback.set_sleep(SleepChoice::Minutes(1));
+        let Sleep::After(at) = fading.playback.sleep() else {
+            panic!("expected a running timer")
+        };
+        fading.playback.tick_sleep(at);
+        assert!(!fading.listener.has_candidate());
+        let heard = fading.listener.hear(LEAD + 800 + 40);
+        assert!(heard.iter().all(|sample| *sample < ramp_of('b').first));
+        fading.playback.follow_player();
+        assert_eq!((fading.playback.sleep(), playing(&fading.playback)), (Sleep::Off, "a"));
+        assert!(fading.playback.player.paused());
+    }
+
+    #[test]
+    fn gapless_a_song_is_prepared_about_ten_seconds_before_its_end() {
+        let shelf = Shelf::with(&[("a", Song::ramp(1, 20_000)), ("b", ramp_of('b'))]);
+        let (signals, _inbox) = mpsc::channel();
+        let player = player(&shelf, || {});
+        let mut listener = Listener::of(&player);
+        let saved = Saved {
+            queue: songs("ab"),
+            current: Some(0),
+            ..Saved::default()
+        };
+        let mut playback = Playback::new(player, Arc::new(Client::new(String::new())), signals, &saved);
+        playback.radio = no_radio;
+        playback.play_index(0);
+        playback.player.pretend_to_play();
+        let status = playback.player.status();
+        let listen_to = |listener: &mut Listener, ms: u64| {
+            until("the song has played this far", || {
+                listener.hear(100);
+                status.position_ms() >= ms
+            });
+        };
+        listen_to(&mut listener, 6_000);
+        assert_eq!(shelf.opens("b"), 0);
+        listen_to(&mut listener, 10_500);
+        until("the next song is asked for", || shelf.opens("b") == 1);
+    }
+
+    #[test]
+    fn gapless_a_missing_failed_late_or_contended_candidate_falls_back_to_one_normal_load() {
+        for trouble in ["missing", "failed", "late", "contended"] {
+            let mut rig = rig("abc", 0, Repeat::Off);
+            rig.playback.take_started();
+            match trouble {
+                "failed" => {
+                    rig.listener.decoded();
+                    rig.listener.discard_candidate();
+                    rig.shelf.fail_once("b");
+                    rig.playback.preload_next();
+                    until("the preparation has failed", || !rig.shelf.failure_pending("b"));
+                }
+                "late" => {
+                    rig.listener.decoded();
+                    rig.listener.discard_candidate();
+                    rig.shelf.hold("b");
+                    let before = rig.shelf.opens("b");
+                    rig.playback.preload_next();
+                    until("the preparation is stuck", || rig.shelf.opens("b") > before);
+                }
+                _ => {
+                    rig.listener.prepared();
+                    if trouble == "missing" {
+                        rig.listener.discard_candidate();
+                    }
+                }
+            }
+            rig.listener.decoded();
+            let version = rig.playback.version();
+            let heard = if trouble == "contended" {
+                let mut heard = rig.listener.hear(LEAD + 799);
+                heard.extend(rig.listener.hear_while_contended(1 + LEAD));
+                heard
+            } else {
+                rig.listener.hear(LEAD + 800 + LEAD)
+            };
+            assert!(heard[LEAD + 800..].iter().all(|sample| *sample == 0.0), "{trouble}");
+            assert_eq!(rig.listener.committed(), None, "{trouble}");
+            rig.playback.follow_player();
+            rig.shelf.release("b");
+            rig.playback.follow_player();
+            assert_eq!(rig.playback.current(), Some(1), "{trouble}");
+            assert_eq!(rig.playback.version(), version + 1, "{trouble}");
+            assert_eq!(order(&rig.playback.take_started()), "b", "{trouble}");
+            rig.listener.decoded();
+            let after = rig.listener.hear(LEAD + 80);
+            let start = after.iter().position(|sample| *sample != 0.0).unwrap();
+            assert_eq!(after[start..start + 8], ramp_of('b').samples()[..8], "{trouble}");
+            assert!(!rig.playback.player.take_ended(), "{trouble}");
         }
     }
 

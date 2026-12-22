@@ -2,7 +2,10 @@ use crate::opus::OpusStream;
 use crate::ytm;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64,
+    Ordering::{AcqRel, Relaxed, Release},
+};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -36,6 +39,8 @@ const RAMP_MS: u32 = 20;
 const STALL_AFTER: Duration = Duration::from_millis(700);
 const RECOVERED_AFTER_MS: u64 = 5000;
 const NO_OUTPUT: &str = "No audio output device was found";
+const PREPARE_AHEAD_MS: u64 = 10_000;
+const PREFIX_MS: u64 = 400;
 
 fn retry_delay(retry: u32) -> Option<Duration> {
     (1..=LOAD_RETRIES).contains(&retry).then(|| Duration::from_secs(1 << (retry - 1)))
@@ -61,8 +66,12 @@ struct Shared {
     even_volume: AtomicBool,
     fading_out: AtomicBool,
     fade_ms: AtomicU32,
+    revision: AtomicU64,
     error: Mutex<Option<ytm::StreamError>>,
     carry: Mutex<Option<Carry>>,
+    transition: Mutex<Transition>,
+    #[cfg(test)]
+    queued_end: AtomicU64,
     #[cfg(feature = "capture")]
     play_pressed: Mutex<Option<Instant>>,
 }
@@ -73,6 +82,175 @@ struct Carry {
     channels: u16,
     gain: f32,
     epoch: u64,
+    ahead: VecDeque<Chunk>,
+}
+
+struct Plan {
+    video_id: String,
+    index: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Token {
+    generation: u64,
+    epoch: u64,
+    revision: u64,
+    index: usize,
+}
+
+#[derive(Default)]
+struct Ticket {
+    cancelled: AtomicBool,
+    adopted_generation: AtomicU64,
+}
+
+impl Ticket {
+    fn gate(self: &Arc<Self>, shared: &Arc<Shared>) -> Gate {
+        let (ticket, shared) = (self.clone(), shared.clone());
+        Arc::new(move || {
+            let adopted = ticket.adopted_generation.load(Relaxed);
+            !ticket.cancelled.load(Relaxed) && (adopted == 0 || adopted == shared.generation.load(Relaxed))
+        })
+    }
+}
+
+struct Job {
+    token: Token,
+    ticket: Arc<Ticket>,
+    video_id: String,
+}
+
+struct Prepared {
+    track: Track,
+    prefix: VecDeque<Chunk>,
+    drained: bool,
+}
+
+impl Prepared {
+    fn decode(mut track: Track, gate: &Gate) -> Option<Self> {
+        let mut prefix = VecDeque::new();
+        let mut buffered_us = 0;
+        let mut drained = false;
+        while buffered_us < PREFIX_MS * 1000 {
+            if !gate() {
+                return None;
+            }
+            match track.next_chunk(0) {
+                Ok(Some(chunk)) if chunk.samples.is_empty() => {}
+                Ok(Some(chunk)) => {
+                    buffered_us += (chunk.samples.len() / chunk.channels.max(1) as usize) as u64 * 1_000_000 / chunk.rate.max(1) as u64;
+                    prefix.push_back(chunk);
+                }
+                Ok(None) => {
+                    drained = true;
+                    break;
+                }
+                Err(_) => return None,
+            }
+        }
+        (!prefix.is_empty()).then_some(Self { track, prefix, drained })
+    }
+}
+
+struct Candidate {
+    token: Token,
+    ticket: Arc<Ticket>,
+    ready: Option<Box<Prepared>>,
+}
+
+#[derive(Default)]
+struct Transition {
+    decoder: Option<Sender<Cmd>>,
+    plan: Option<Plan>,
+    candidate: Option<Candidate>,
+    committed: Option<usize>,
+}
+
+impl Transition {
+    fn discard(&mut self) -> Option<Candidate> {
+        self.candidate
+            .take()
+            .inspect(|candidate| candidate.ticket.cancelled.store(true, Relaxed))
+    }
+
+    fn replace_plan(&mut self, shared: &Shared, plan: Option<Plan>) -> Option<Candidate> {
+        self.plan = plan;
+        shared.revision.fetch_add(1, Relaxed);
+        self.discard()
+    }
+
+    fn token(&self, shared: &Shared, generation: u64, epoch: u64) -> Option<Token> {
+        let index = self.plan.as_ref()?.index;
+        let current = shared.generation.load(Relaxed) == generation && shared.epoch.load(Relaxed) == epoch;
+        current.then(|| Token {
+            generation,
+            epoch,
+            revision: shared.revision.load(Relaxed),
+            index,
+        })
+    }
+
+    fn request(&mut self, shared: &Shared, generation: u64, epoch: u64) -> Option<(Job, Option<Candidate>)> {
+        let token = self.token(shared, generation, epoch)?;
+        if self.candidate.as_ref().is_some_and(|candidate| candidate.token == token) {
+            return None;
+        }
+        let video_id = self.plan.as_ref()?.video_id.clone();
+        let stale = self.discard();
+        let ticket = Arc::new(Ticket::default());
+        self.candidate = Some(Candidate {
+            token,
+            ticket: ticket.clone(),
+            ready: None,
+        });
+        Some((Job { token, ticket, video_id }, stale))
+    }
+
+    fn publish(&mut self, token: Token, ready: Option<Prepared>) -> Option<Prepared> {
+        match self.candidate.as_mut().filter(|candidate| candidate.token == token) {
+            Some(candidate) => {
+                candidate.ready = ready.map(Box::new);
+                None
+            }
+            None => ready,
+        }
+    }
+
+    fn commit(&mut self, shared: &Shared) -> Option<VecDeque<Chunk>> {
+        let token = self.token(shared, shared.generation.load(Relaxed), shared.epoch.load(Relaxed))?;
+        let candidate = self
+            .candidate
+            .take_if(|candidate| candidate.token == token && candidate.ready.is_some())?;
+        let Prepared {
+            mut track,
+            mut prefix,
+            drained,
+        } = *candidate.ready?;
+        let generation = shared.generation.fetch_add(1, Relaxed) + 1;
+        let epoch = shared.epoch.fetch_add(1, Relaxed) + 1;
+        candidate.ticket.adopted_generation.store(generation, Relaxed);
+        track.generation = generation;
+        for chunk in &mut prefix {
+            chunk.epoch = epoch;
+        }
+        shared.position_ms.store(prefix.front().map_or(0, |chunk| chunk.start_ms), Relaxed);
+        shared.duration_ms.store(track.state.duration_ms.load(Relaxed), Relaxed);
+        shared.buffered.store(track.state.buffered.load(Relaxed), Relaxed);
+        for flag in [&shared.ended, &shared.loading, &shared.buffering, &shared.failed] {
+            flag.store(false, Relaxed);
+        }
+        self.plan = None;
+        shared.revision.fetch_add(1, Relaxed);
+        self.committed = Some(token.index);
+        if let Some(decoder) = &self.decoder {
+            let _ = decoder.send(Cmd::Promote {
+                track: Box::new(track),
+                drained,
+                epoch,
+            });
+        }
+        Some(prefix)
+    }
 }
 
 struct StreamState {
@@ -147,6 +325,20 @@ struct Chunk {
     end: bool,
 }
 
+impl Chunk {
+    fn end_of_track(epoch: u64) -> Self {
+        Self {
+            samples: Vec::new(),
+            start_ms: 0,
+            epoch,
+            rate: 0,
+            channels: 0,
+            gain: 1.0,
+            end: true,
+        }
+    }
+}
+
 enum Cmd {
     Load {
         video_id: String,
@@ -166,6 +358,12 @@ enum Cmd {
     },
     Seek {
         ms: u64,
+        epoch: u64,
+    },
+    Plan,
+    Promote {
+        track: Box<Track>,
+        drained: bool,
         epoch: u64,
     },
 }
@@ -472,6 +670,8 @@ impl Track {
             let time = self.time_base.map(|base| base.calc_time(packet.ts()));
             let mut start_ms = time.map_or(0, |t| t.seconds * 1000 + (t.frac * 1000.0) as u64);
             let samples = buffer.samples();
+            let kept_end = samples.len().saturating_sub(packet.trim_end() as usize * channels);
+            let samples = &samples[(packet.trim_start() as usize * channels).min(kept_end)..kept_end];
             let mut from = 0;
             if let Some(target) = self.trim_ms {
                 let end_ms = start_ms + (samples.len() / channels) as u64 * 1000 / spec.rate as u64;
@@ -548,8 +748,113 @@ fn resolve_if(yt: &ytm::Client, urls: &Urls, video_id: &str, current: &impl Fn()
     Ok(Some(stream))
 }
 
+trait Streams: Send + Sync {
+    fn open(&self, video_id: &str, generation: u64, gate: &Gate) -> Result<Option<Track>, ytm::StreamError>;
+    fn cached(&self, video_id: &str) -> bool;
+    fn warm(&self, video_id: &str, current: &dyn Fn() -> bool);
+    fn forget(&self, video_id: &str);
+}
+
+struct YouTube {
+    yt: Arc<ytm::Client>,
+    urls: Urls,
+}
+
+impl Streams for YouTube {
+    fn open(&self, video_id: &str, generation: u64, gate: &Gate) -> Result<Option<Track>, ytm::StreamError> {
+        Track::open_if(&self.yt, &self.urls, video_id, generation, gate).or_else(|message| {
+            if message.unavailable {
+                return Err(message);
+            }
+            self.forget(video_id);
+            if gate() && self.yt.refresh_clients() {
+                Track::open_if(&self.yt, &self.urls, video_id, generation, gate)
+            } else {
+                Err(message)
+            }
+        })
+    }
+
+    fn cached(&self, video_id: &str) -> bool {
+        cached(&self.urls, video_id)
+    }
+
+    fn warm(&self, video_id: &str, current: &dyn Fn() -> bool) {
+        let _ = resolve_if(&self.yt, &self.urls, video_id, &|| current());
+    }
+
+    fn forget(&self, video_id: &str) {
+        self.urls.lock().unwrap().remove(video_id);
+    }
+}
+
+fn prepare_loop(jobs: Receiver<Job>, shared: Arc<Shared>, streams: Arc<dyn Streams>) {
+    while let Ok(mut job) = jobs.recv() {
+        while let Ok(newer) = jobs.try_recv() {
+            job = newer;
+        }
+        let gate = job.ticket.gate(&shared);
+        if !gate() {
+            continue;
+        }
+        let ready = streams
+            .open(&job.video_id, 0, &gate)
+            .ok()
+            .flatten()
+            .and_then(|track| Prepared::decode(track, &gate));
+        let unwanted = shared.transition.lock().unwrap().publish(job.token, ready);
+        drop(unwanted);
+    }
+}
+
+#[cfg(feature = "capture")]
+#[derive(Default)]
+struct Meter {
+    generation: u64,
+    silence: u64,
+    quiet_end: u64,
+    quiet_start: Option<u64>,
+    promoted: bool,
+}
+
+#[cfg(feature = "capture")]
+impl Meter {
+    const QUIET: f32 = 1.0 / 10_000.0;
+
+    fn heard(&mut self, generation: u64, chunk: &Chunk) {
+        let quiet = |sample: &&f32| sample.abs() < Self::QUIET;
+        let ms = |samples: u64| samples as f64 * 1000.0 / (chunk.rate.max(1) as u64 * chunk.channels.max(1) as u64) as f64;
+        if self.generation != 0 && self.generation != generation {
+            eprintln!(
+                "handoff: inserted_silent_samples={} ({:.1} ms) prepared={} quiet_end_of_first={:.1} ms rate={}",
+                self.silence,
+                ms(self.silence),
+                if self.promoted { "yes" } else { "no" },
+                ms(self.quiet_end),
+                chunk.rate,
+            );
+            (self.quiet_start, self.quiet_end) = (Some(0), 0);
+        }
+        if let Some(before) = self.quiet_start {
+            let leading = chunk.samples.iter().take_while(quiet).count();
+            let total = before + leading as u64;
+            self.quiet_start = Some(total);
+            if leading < chunk.samples.len() {
+                eprintln!("handoff: quiet_start_of_second={:.1} ms", ms(total));
+                self.quiet_start = None;
+            }
+        }
+        let trailing = chunk.samples.iter().rev().take_while(quiet).count();
+        self.quiet_end = trailing as u64 + if trailing == chunk.samples.len() { self.quiet_end } else { 0 };
+        (self.generation, self.silence, self.promoted) = (generation, 0, false);
+    }
+}
+
 struct PcmSource {
     chunks: Chunks,
+    ahead: VecDeque<Chunk>,
+    #[cfg(feature = "capture")]
+    meter: Meter,
     samples: Vec<f32>,
     at: usize,
     rate: u32,
@@ -567,14 +872,12 @@ struct PcmSource {
 
 impl PcmSource {
     fn new(chunks: Chunks, shared: Arc<Shared>, wake: Wake) -> Self {
-        let carried = shared
-            .carry
-            .lock()
-            .unwrap()
-            .take()
-            .filter(|carry| carry.epoch == shared.epoch.load(Relaxed));
+        let carried = shared.carry.lock().unwrap().take();
         let mut source = Self {
             chunks,
+            ahead: VecDeque::new(),
+            #[cfg(feature = "capture")]
+            meter: Meter::default(),
             samples: vec![0.0; SILENCE_SAMPLES],
             at: 0,
             rate: 44_100,
@@ -590,16 +893,67 @@ impl PcmSource {
             wake,
         };
         if let Some(carry) = carried {
-            source.samples = carry.samples;
-            source.rate = carry.rate;
-            source.channels = carry.channels;
-            source.track_gain = carry.gain;
-            source.epoch = carry.epoch;
-            source.silent = false;
-            source.level = 0.0;
-            source.aim();
+            let epoch = source.shared.epoch.load(Relaxed);
+            source.ahead = carry.ahead;
+            source.ahead.retain(|chunk| chunk.epoch == epoch);
+            if carry.epoch == epoch && !carry.samples.is_empty() {
+                source.samples = carry.samples;
+                source.rate = carry.rate;
+                source.channels = carry.channels;
+                source.track_gain = carry.gain;
+                source.epoch = carry.epoch;
+                source.silent = false;
+                source.level = 0.0;
+                source.aim();
+            }
         }
         source
+    }
+
+    fn pull(&mut self) -> Option<Chunk> {
+        let chunks = self.chunks.lock().unwrap();
+        while let Ok(chunk) = chunks.try_recv() {
+            if chunk.epoch == self.shared.epoch.load(Relaxed) && (chunk.end || !chunk.samples.is_empty()) {
+                return Some(chunk);
+            }
+        }
+        None
+    }
+
+    fn promote(&mut self) -> bool {
+        if self.shared.fading_out.load(Relaxed) {
+            return false;
+        }
+        let Ok(mut transition) = self.shared.transition.try_lock() else {
+            return false;
+        };
+        let Some(prefix) = transition.commit(&self.shared) else {
+            return false;
+        };
+        drop(transition);
+        self.ahead = prefix;
+        #[cfg(feature = "capture")]
+        {
+            self.meter.promoted = true;
+        }
+        (self.wake)();
+        true
+    }
+
+    fn look_ahead(&mut self) {
+        if self.ahead.is_empty()
+            && let Some(chunk) = self.pull()
+            && !(chunk.end && self.promote())
+        {
+            self.ahead.push_back(chunk);
+        }
+    }
+
+    fn upcoming_format(&self) -> Option<&Chunk> {
+        let epoch = self.shared.epoch.load(Relaxed);
+        self.ahead
+            .front()
+            .filter(|chunk| self.at >= self.samples.len() && !chunk.end && chunk.epoch == epoch)
     }
 
     fn aim(&mut self) {
@@ -631,19 +985,19 @@ impl PcmSource {
 
     fn refill_samples(&mut self) {
         self.at = 0;
-        while let Ok(chunk) = self.chunks.lock().unwrap().try_recv() {
+        while let Some(chunk) = self.ahead.pop_front().or_else(|| self.pull()) {
             if chunk.epoch != self.shared.epoch.load(Relaxed) {
                 continue;
             }
             if chunk.end {
+                if self.promote() {
+                    continue;
+                }
                 self.starved = None;
                 self.shared.buffering.store(false, Relaxed);
-                self.shared.ended.store(true, Relaxed);
+                self.shared.ended.store(true, Release);
                 (self.wake)();
                 break;
-            }
-            if chunk.samples.is_empty() {
-                continue;
             }
             self.starved = None;
             self.shared.buffering.store(false, Relaxed);
@@ -655,6 +1009,8 @@ impl PcmSource {
                     pressed.elapsed().as_secs_f32() * 1000.0
                 ));
             }
+            #[cfg(feature = "capture")]
+            self.meter.heard(self.shared.generation.load(Relaxed), &chunk);
             self.epoch = chunk.epoch;
             self.rate = chunk.rate;
             self.channels = chunk.channels;
@@ -664,6 +1020,10 @@ impl PcmSource {
         }
         self.samples.clear();
         self.samples.resize(SILENCE_SAMPLES, 0.0);
+        #[cfg(feature = "capture")]
+        {
+            self.meter.silence += SILENCE_SAMPLES as u64;
+        }
         let since = *self.starved.get_or_insert_with(Instant::now);
         if since.elapsed() >= STALL_AFTER && !self.shared.paused.load(Relaxed) && !self.shared.buffering.swap(true, Relaxed) {
             (self.wake)();
@@ -673,13 +1033,19 @@ impl PcmSource {
 
 impl Drop for PcmSource {
     fn drop(&mut self) {
-        if !self.silent && self.at < self.samples.len() {
+        let samples = if !self.silent && self.at < self.samples.len() {
+            self.samples.split_off(self.at)
+        } else {
+            Vec::new()
+        };
+        if !samples.is_empty() || !self.ahead.is_empty() {
             *self.shared.carry.lock().unwrap() = Some(Carry {
-                samples: self.samples.split_off(self.at),
+                samples,
                 rate: self.rate,
                 channels: self.channels,
                 gain: self.track_gain,
                 epoch: self.epoch,
+                ahead: std::mem::take(&mut self.ahead),
             });
         }
     }
@@ -701,21 +1067,28 @@ impl Iterator for PcmSource {
                 (self.level - self.step).max(self.target)
             };
         }
-        Some(sample * self.level)
+        let heard = sample * self.level;
+        if self.at >= self.samples.len() {
+            self.look_ahead();
+        }
+        Some(heard)
     }
 }
 
 impl rodio::Source for PcmSource {
     fn current_span_len(&self) -> Option<usize> {
-        Some(self.samples.len())
+        Some(match self.samples.len().saturating_sub(self.at) {
+            0 => self.upcoming_format().map_or(self.samples.len(), |chunk| chunk.samples.len()),
+            left => left,
+        })
     }
 
     fn channels(&self) -> rodio::ChannelCount {
-        self.channels
+        self.upcoming_format().map_or(self.channels, |chunk| chunk.channels)
     }
 
     fn sample_rate(&self) -> rodio::SampleRate {
-        self.rate
+        self.upcoming_format().map_or(self.rate, |chunk| chunk.rate)
     }
 
     fn total_duration(&self) -> Option<Duration> {
@@ -723,16 +1096,8 @@ impl rodio::Source for PcmSource {
     }
 }
 
-fn spawn_open(
-    video_id: String,
-    generation: u64,
-    retry: u32,
-    shared: &Arc<Shared>,
-    replies: &Sender<Cmd>,
-    yt: &Arc<ytm::Client>,
-    urls: &Urls,
-) {
-    let (replies, shared, yt, urls) = (replies.clone(), shared.clone(), yt.clone(), urls.clone());
+fn spawn_open(video_id: String, generation: u64, retry: u32, shared: &Arc<Shared>, replies: &Sender<Cmd>, streams: &Arc<dyn Streams>) {
+    let (replies, shared, streams) = (replies.clone(), shared.clone(), streams.clone());
     std::thread::spawn(move || {
         let gate: Gate = {
             let shared = shared.clone();
@@ -749,17 +1114,7 @@ fn spawn_open(
                     return;
                 }
             }
-            let opened = Track::open_if(&yt, &urls, &video_id, generation, &gate).or_else(|message| {
-                if message.unavailable {
-                    return Err(message);
-                }
-                urls.lock().unwrap().remove(&video_id);
-                if gate() && yt.refresh_clients() {
-                    Track::open_if(&yt, &urls, &video_id, generation, &gate)
-                } else {
-                    Err(message)
-                }
-            });
+            let opened = streams.open(&video_id, generation, &gate);
             attempt += 1;
             if opened.is_ok() || opened.as_ref().is_err_and(|error| error.unavailable) || retry_delay(attempt).is_none() {
                 break opened;
@@ -772,7 +1127,7 @@ fn spawn_open(
             Ok(Some(track)) => Cmd::Opened(track),
             Ok(None) => return,
             Err(message) => {
-                urls.lock().unwrap().remove(&video_id);
+                streams.forget(&video_id);
                 Cmd::Failed { generation, message }
             }
         };
@@ -791,9 +1146,9 @@ fn decode_loop(
     commands: Receiver<Cmd>,
     replies: Sender<Cmd>,
     pcm: SyncSender<Chunk>,
+    jobs: Sender<Job>,
     shared: Arc<Shared>,
-    yt: Arc<ytm::Client>,
-    urls: Urls,
+    streams: Arc<dyn Streams>,
     wake: Wake,
 ) {
     let mut track: Option<Track> = None;
@@ -801,10 +1156,31 @@ fn decode_loop(
     let mut resume: Option<u64> = None;
     let mut epoch = 0;
     let mut recovery = Recovery::new();
+    let mut near_end = false;
+    let mut asked = None;
     loop {
+        if near_end && let Some(playing) = &track {
+            let now = (epoch, shared.revision.load(Relaxed));
+            if asked != Some(now) {
+                asked = Some(now);
+                let requested = shared.transition.lock().unwrap().request(&shared, playing.generation, epoch);
+                if let Some((job, stale)) = requested {
+                    drop(stale);
+                    let _ = jobs.send(job);
+                }
+            }
+        }
         if let Some(chunk) = pending.take() {
+            #[cfg(test)]
+            let ending = chunk.end.then_some(chunk.epoch);
             match pcm.try_send(chunk) {
-                Ok(()) => {}
+                Ok(()) =>
+                {
+                    #[cfg(test)]
+                    if let Some(epoch) = ending {
+                        shared.queued_end.store(epoch, Relaxed);
+                    }
+                }
                 Err(TrySendError::Full(chunk)) => pending = Some(chunk),
                 Err(TrySendError::Disconnected(_)) => return,
             }
@@ -842,16 +1218,16 @@ fn decode_loop(
                 retry,
             }) if current(generation) => {
                 recovery.reset();
-                (track, pending, resume, epoch) = (None, None, None, started);
-                spawn_open(video_id, generation, retry, &shared, &replies, &yt, &urls);
+                (track, pending, resume, epoch, near_end) = (None, None, None, started, false);
+                spawn_open(video_id, generation, retry, &shared, &replies, &streams);
             }
             Some(Cmd::Reopen {
                 video_id,
                 generation,
                 retry,
             }) if current(generation) => {
-                (track, pending) = (None, None);
-                spawn_open(video_id, generation, retry, &shared, &replies, &yt, &urls);
+                (track, pending, near_end) = (None, None, false);
+                spawn_open(video_id, generation, retry, &shared, &replies, &streams);
             }
             Some(Cmd::Opened(mut opened)) if current(opened.generation) => {
                 shared.duration_ms.store(opened.state.duration_ms.load(Relaxed), Relaxed);
@@ -877,7 +1253,7 @@ fn decode_loop(
                 wake();
             }
             Some(Cmd::Seek { ms, epoch: flushed }) => {
-                (pending, epoch) = (None, flushed);
+                (pending, epoch, near_end) = (None, flushed, false);
                 match &mut track {
                     Some(track) => {
                         if let Err(message) = track.seek(ms) {
@@ -892,10 +1268,22 @@ fn decode_loop(
                     None => resume = Some(ms),
                 }
             }
+            Some(Cmd::Promote {
+                track: mut promoted,
+                drained,
+                epoch: started,
+            }) if current(promoted.generation) => {
+                recovery.reset();
+                promoted.finished = drained;
+                pending = drained.then(|| Chunk::end_of_track(started));
+                (track, resume, epoch, near_end) = (Some(*promoted), None, started, drained);
+            }
             _ => {}
         }
         if let Some(failure) = failed_seek {
-            (track, pending) = (None, None);
+            (track, pending, near_end) = (None, None, false);
+            let stale = shared.transition.lock().unwrap().discard();
+            drop(stale);
             if current(failure.generation) {
                 if recovery.begin(failure.ms) {
                     resume = Some(failure.ms);
@@ -923,23 +1311,20 @@ fn decode_loop(
         match playing.next_chunk(epoch) {
             Ok(Some(chunk)) => {
                 recovery.played(chunk.start_ms);
+                near_end = playing.state.duration_ms.load(Relaxed).saturating_sub(chunk.start_ms) <= PREPARE_AHEAD_MS;
                 pending = Some(chunk);
             }
             Ok(None) => {
                 playing.finished = true;
-                pending = Some(Chunk {
-                    samples: Vec::new(),
-                    start_ms: 0,
-                    epoch,
-                    rate: 0,
-                    channels: 0,
-                    gain: 1.0,
-                    end: true,
-                });
+                near_end = true;
+                pending = Some(Chunk::end_of_track(epoch));
             }
             Err(message) => {
+                near_end = false;
                 if current(playing.generation) {
-                    urls.lock().unwrap().remove(&playing.video_id);
+                    streams.forget(&playing.video_id);
+                    let stale = shared.transition.lock().unwrap().discard();
+                    drop(stale);
                     let resume_ms = shared.position_ms.load(Relaxed);
                     if recovery.begin(resume_ms) {
                         epoch = bump_epoch(&shared.epoch, epoch);
@@ -1162,21 +1547,27 @@ pub struct Player {
     wanted_paused: AtomicBool,
     output: Option<Output>,
     no_output: bool,
-    yt: Arc<ytm::Client>,
-    urls: Urls,
+    streams: Arc<dyn Streams>,
 }
 
 impl Player {
     pub fn new(yt: Arc<ytm::Client>, wake: impl Fn() + Send + Sync + 'static) -> Self {
-        let wake: Wake = Arc::new(wake);
+        let streams = Arc::new(YouTube { yt, urls: Urls::default() });
+        Self::with_streams(streams, Arc::new(wake))
+    }
+
+    fn with_streams(streams: Arc<dyn Streams>, wake: Wake) -> Self {
         let shared = Arc::new(Shared::default());
         shared.paused.store(true, Relaxed);
         shared.even_volume.store(true, Relaxed);
-        let urls = Urls::default();
         let (commands, inbox) = mpsc::channel();
         let (pcm, chunks) = mpsc::sync_channel(QUEUED_CHUNKS);
-        let worker = (commands.clone(), shared.clone(), yt.clone(), urls.clone(), wake.clone());
-        std::thread::spawn(move || decode_loop(inbox, worker.0, pcm, worker.1, worker.2, worker.3, worker.4));
+        let (jobs, requested) = mpsc::channel();
+        shared.transition.lock().unwrap().decoder = Some(commands.clone());
+        let preparer = (shared.clone(), streams.clone());
+        std::thread::spawn(move || prepare_loop(requested, preparer.0, preparer.1));
+        let worker = (commands.clone(), shared.clone(), streams.clone(), wake.clone());
+        std::thread::spawn(move || decode_loop(inbox, worker.0, pcm, jobs, worker.1, worker.2, worker.3));
         Self {
             commands,
             shared,
@@ -1187,8 +1578,7 @@ impl Player {
             wanted_paused: AtomicBool::new(true),
             output: None,
             no_output: true,
-            yt,
-            urls,
+            streams,
         }
     }
 
@@ -1242,7 +1632,33 @@ impl Player {
         (self.wake)();
     }
 
+    pub fn plan_next(&self, next: Option<(&str, usize)>) {
+        let plan = next.map(|(video_id, index)| Plan {
+            video_id: video_id.to_owned(),
+            index,
+        });
+        let stale = self.shared.transition.lock().unwrap().replace_plan(&self.shared, plan);
+        drop(stale);
+        let _ = self.commands.send(Cmd::Plan);
+    }
+
+    pub fn withdraw_next(&self) -> Option<usize> {
+        let mut transition = self.shared.transition.lock().unwrap();
+        let stale = transition.replace_plan(&self.shared, None);
+        let committed = transition.committed.take();
+        drop(transition);
+        drop(stale);
+        committed
+    }
+
+    pub fn take_committed(&self) -> Option<usize> {
+        self.shared.transition.lock().unwrap().committed.take()
+    }
+
     pub fn load(&self, video_id: &str) {
+        let mut transition = self.shared.transition.lock().unwrap();
+        let stale = transition.replace_plan(&self.shared, None);
+        transition.committed = None;
         let generation = self.shared.generation.fetch_add(1, Relaxed) + 1;
         let epoch = self.shared.epoch.fetch_add(1, Relaxed) + 1;
         self.shared.position_ms.store(0, Relaxed);
@@ -1253,6 +1669,8 @@ impl Player {
         self.shared.failed.store(false, Relaxed);
         self.shared.buffering.store(false, Relaxed);
         self.shared.error.lock().unwrap().take();
+        drop(transition);
+        drop(stale);
         let _ = self.commands.send(Cmd::Load {
             video_id: video_id.to_owned(),
             generation,
@@ -1263,18 +1681,22 @@ impl Player {
     }
 
     pub fn preload(&self, video_id: &str) {
-        if cached(&self.urls, video_id) {
+        if self.streams.cached(video_id) {
             return;
         }
-        let (yt, urls, video_id, shared) = (self.yt.clone(), self.urls.clone(), video_id.to_owned(), self.shared.clone());
+        let (streams, video_id, shared) = (self.streams.clone(), video_id.to_owned(), self.shared.clone());
         let generation = shared.generation.load(Relaxed);
-        std::thread::spawn(move || resolve_if(&yt, &urls, &video_id, &|| shared.generation.load(Relaxed) == generation));
+        std::thread::spawn(move || streams.warm(&video_id, &|| shared.generation.load(Relaxed) == generation));
     }
 
     pub fn seek(&self, ms: u64) {
+        let mut transition = self.shared.transition.lock().unwrap();
+        let stale = transition.discard();
         let epoch = self.shared.epoch.fetch_add(1, Relaxed) + 1;
         self.shared.position_ms.store(ms, Relaxed);
         self.shared.ended.store(false, Relaxed);
+        drop(transition);
+        drop(stale);
         let _ = self.commands.send(Cmd::Seek { ms, epoch });
     }
 
@@ -1351,7 +1773,7 @@ impl Player {
     #[cfg(test)]
     pub fn end_at(&self, position_ms: u64) {
         self.shared.position_ms.store(position_ms, Relaxed);
-        self.shared.ended.store(true, Relaxed);
+        self.shared.ended.store(true, Release);
         (self.wake)();
     }
 
@@ -1365,7 +1787,7 @@ impl Player {
     }
 
     pub fn take_ended(&self) -> bool {
-        self.shared.ended.swap(false, Relaxed)
+        self.shared.ended.swap(false, AcqRel)
     }
 
     pub fn take_error(&self) -> Option<ytm::StreamError> {
@@ -1419,8 +1841,541 @@ pub fn selftest(query: &str) -> Result<String, String> {
 }
 
 #[cfg(test)]
+pub mod fake {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicUsize;
+    use symphonia::core::audio::{AsAudioBufferRef, AudioBuffer, AudioBufferRef, Channels, Signal, SignalSpec};
+    use symphonia::core::codecs::{CodecDescriptor, CodecParameters, FinalizeResult};
+    use symphonia::core::formats::{Cue, Packet, SeekedTo, Track as FormatTrack};
+    use symphonia::core::meta::{Metadata, MetadataLog};
+
+    pub const LEAD: usize = SILENCE_SAMPLES;
+
+    pub fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct Song {
+        pub rate: u32,
+        pub frames: usize,
+        pub first: f32,
+        pub step: f32,
+        pub gain: f32,
+        pub priming: u32,
+        pub padding: u32,
+    }
+
+    impl Song {
+        pub fn ramp(number: u32, frames: usize) -> Self {
+            Self {
+                rate: 1000,
+                frames,
+                first: (number * 100_000 + 1) as f32,
+                step: 1.0,
+                gain: 1.0,
+                priming: 0,
+                padding: 0,
+            }
+        }
+
+        pub fn level(value: f32, rate: u32, frames: usize) -> Self {
+            Self {
+                rate,
+                first: value,
+                step: 0.0,
+                ..Self::ramp(0, frames)
+            }
+        }
+
+        pub fn samples(&self) -> Vec<f32> {
+            (0..self.frames * 2).map(|at| self.first + self.step * at as f32).collect()
+        }
+
+        fn duration_ms(&self) -> u64 {
+            self.frames as u64 * 1000 / self.rate as u64
+        }
+
+        pub(super) fn track(&self, video_id: &str, generation: u64, state: Arc<StreamState>, live: &Arc<AtomicUsize>) -> Track {
+            state.duration_ms.store(self.duration_ms(), Relaxed);
+            let packet = self.rate as usize / 20;
+            let samples = self.samples();
+            let count = self.frames.div_ceil(packet);
+            let packets = samples
+                .chunks(packet * 2)
+                .enumerate()
+                .map(|(at, frames)| {
+                    let bytes: Vec<u8> = frames.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+                    let trim_start = if at == 0 { self.priming } else { 0 };
+                    let trim_end = if at + 1 == count { self.padding } else { 0 };
+                    Packet::new_trimmed_from_slice(0, (at * packet) as u64, (frames.len() / 2) as u64, trim_start, trim_end, &bytes)
+                })
+                .collect();
+            live.fetch_add(1, Relaxed);
+            Track {
+                video_id: video_id.to_owned(),
+                generation,
+                format: Box::new(Packets {
+                    packets,
+                    at: 0,
+                    tracks: vec![FormatTrack::new(0, CodecParameters::new())],
+                    metadata: MetadataLog::default(),
+                    live: live.clone(),
+                }),
+                decoder: Box::new(Plain {
+                    params: CodecParameters::new(),
+                    out: AudioBuffer::new(
+                        packet as u64,
+                        SignalSpec::new(self.rate, Channels::FRONT_LEFT | Channels::FRONT_RIGHT),
+                    ),
+                }),
+                id: 0,
+                time_base: Some(TimeBase::new(1, self.rate)),
+                buffer: None,
+                trim_ms: None,
+                finished: false,
+                gain: self.gain,
+                state,
+            }
+        }
+    }
+
+    struct Packets {
+        packets: Vec<Packet>,
+        at: usize,
+        tracks: Vec<FormatTrack>,
+        metadata: MetadataLog,
+        live: Arc<AtomicUsize>,
+    }
+
+    impl Drop for Packets {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, Relaxed);
+        }
+    }
+
+    impl FormatReader for Packets {
+        fn try_new(_: MediaSourceStream, _: &FormatOptions) -> symphonia::core::errors::Result<Self> {
+            Err(DecodeError::Unsupported("fake"))
+        }
+
+        fn cues(&self) -> &[Cue] {
+            &[]
+        }
+
+        fn metadata(&mut self) -> Metadata<'_> {
+            self.metadata.metadata()
+        }
+
+        fn seek(&mut self, _: SeekMode, to: SeekTo) -> symphonia::core::errors::Result<SeekedTo> {
+            let SeekTo::Time { time, .. } = to else {
+                return Err(DecodeError::Unsupported("fake"));
+            };
+            let rate = self.packets.first().map_or(1, |packet| packet.dur() * 20);
+            let target = time.seconds * rate + (time.frac * rate as f64) as u64;
+            self.at = self.packets.iter().rposition(|packet| packet.ts() <= target).unwrap_or(0);
+            let actual_ts = self.packets.get(self.at).map_or(0, Packet::ts);
+            Ok(SeekedTo {
+                track_id: 0,
+                required_ts: target,
+                actual_ts,
+            })
+        }
+
+        fn tracks(&self) -> &[FormatTrack] {
+            &self.tracks
+        }
+
+        fn next_packet(&mut self) -> symphonia::core::errors::Result<Packet> {
+            let packet = self.packets.get(self.at).cloned();
+            self.at += 1;
+            packet.ok_or_else(|| DecodeError::IoError(io::ErrorKind::UnexpectedEof.into()))
+        }
+
+        fn into_inner(self: Box<Self>) -> MediaSourceStream {
+            MediaSourceStream::new(Box::new(io::Cursor::new(Vec::new())), Default::default())
+        }
+    }
+
+    struct Plain {
+        params: CodecParameters,
+        out: AudioBuffer<f32>,
+    }
+
+    impl Decoder for Plain {
+        fn try_new(_: &CodecParameters, _: &DecoderOptions) -> symphonia::core::errors::Result<Self> {
+            Err(DecodeError::Unsupported("fake"))
+        }
+
+        fn supported_codecs() -> &'static [CodecDescriptor] {
+            &[]
+        }
+
+        fn reset(&mut self) {}
+
+        fn codec_params(&self) -> &CodecParameters {
+            &self.params
+        }
+
+        fn decode(&mut self, packet: &Packet) -> symphonia::core::errors::Result<AudioBufferRef<'_>> {
+            let samples: Vec<f32> = packet
+                .buf()
+                .chunks_exact(4)
+                .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                .collect();
+            self.out.clear();
+            self.out.render_reserved(Some(samples.len() / 2));
+            for (channel, plane) in self.out.planes_mut().planes().iter_mut().enumerate() {
+                for (frame, sample) in plane.iter_mut().enumerate() {
+                    *sample = samples[frame * 2 + channel];
+                }
+            }
+            Ok(self.out.as_audio_buffer_ref())
+        }
+
+        fn finalize(&mut self) -> FinalizeResult {
+            FinalizeResult::default()
+        }
+
+        fn last_decoded(&self) -> AudioBufferRef<'_> {
+            self.out.as_audio_buffer_ref()
+        }
+    }
+
+    #[derive(Default)]
+    pub struct Shelf {
+        songs: Mutex<HashMap<String, Song>>,
+        opened: Mutex<Vec<String>>,
+        failing: Mutex<HashSet<String>>,
+        held: Mutex<HashSet<String>>,
+        pub live: Arc<AtomicUsize>,
+    }
+
+    impl Shelf {
+        pub fn with(songs: &[(&str, Song)]) -> Arc<Self> {
+            let shelf = Self::default();
+            shelf
+                .songs
+                .lock()
+                .unwrap()
+                .extend(songs.iter().map(|(id, song)| ((*id).to_owned(), *song)));
+            Arc::new(shelf)
+        }
+
+        pub fn opens(&self, id: &str) -> usize {
+            self.opened.lock().unwrap().iter().filter(|opened| *opened == id).count()
+        }
+
+        pub fn fail_once(&self, id: &str) {
+            self.failing.lock().unwrap().insert(id.to_owned());
+        }
+
+        pub fn failure_pending(&self, id: &str) -> bool {
+            self.failing.lock().unwrap().contains(id)
+        }
+
+        pub fn hold(&self, id: &str) {
+            self.held.lock().unwrap().insert(id.to_owned());
+        }
+
+        pub fn release(&self, id: &str) {
+            self.held.lock().unwrap().remove(id);
+        }
+    }
+
+    impl Streams for Shelf {
+        fn open(&self, video_id: &str, generation: u64, gate: &Gate) -> Result<Option<Track>, ytm::StreamError> {
+            self.opened.lock().unwrap().push(video_id.to_owned());
+            while self.held.lock().unwrap().contains(video_id) && gate() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if !gate() {
+                return Ok(None);
+            }
+            if self.failing.lock().unwrap().remove(video_id) {
+                return Err(ytm::StreamError {
+                    message: "broken".to_owned(),
+                    unavailable: true,
+                });
+            }
+            let song = self.songs.lock().unwrap().get(video_id).copied();
+            let song = song.ok_or_else(|| ytm::StreamError::from("no such song".to_owned()))?;
+            Ok(Some(song.track(video_id, generation, StreamState::new(gate.clone()), &self.live)))
+        }
+
+        fn cached(&self, _: &str) -> bool {
+            true
+        }
+
+        fn warm(&self, _: &str, _: &dyn Fn() -> bool) {}
+
+        fn forget(&self, _: &str) {}
+    }
+
+    pub fn player(shelf: &Arc<Shelf>, wake: impl Fn() + Send + Sync + 'static) -> Player {
+        Player::with_streams(shelf.clone(), Arc::new(wake))
+    }
+
+    pub struct Listener {
+        source: Option<PcmSource>,
+        chunks: Chunks,
+        shared: Arc<Shared>,
+        wake: Wake,
+    }
+
+    impl Listener {
+        pub fn of(player: &Player) -> Self {
+            let mut listener = Self {
+                source: None,
+                chunks: player.chunks.clone(),
+                shared: player.shared.clone(),
+                wake: player.wake.clone(),
+            };
+            listener.reconnect();
+            listener
+        }
+
+        pub fn reconnect(&mut self) {
+            self.source = None;
+            self.source = Some(PcmSource::new(self.chunks.clone(), self.shared.clone(), self.wake.clone()));
+        }
+
+        pub(super) fn source(&mut self) -> &mut PcmSource {
+            self.source.as_mut().unwrap()
+        }
+
+        pub(super) fn take_source(&mut self) -> PcmSource {
+            self.source.take().unwrap()
+        }
+
+        pub fn hear(&mut self, samples: usize) -> Vec<f32> {
+            self.source().by_ref().take(samples).collect()
+        }
+
+        pub fn decoded(&mut self) {
+            until("the decoder has queued the end of the song", || {
+                if let Some(source) = &mut self.source {
+                    source.look_ahead();
+                }
+                self.shared.queued_end.load(Relaxed) == self.shared.epoch.load(Relaxed)
+            });
+        }
+
+        pub fn prefix_ms(&self) -> Option<u64> {
+            let transition = self.shared.transition.lock().unwrap();
+            let candidate = transition.candidate.as_ref()?;
+            let current = transition.token(&self.shared, self.shared.generation.load(Relaxed), self.shared.epoch.load(Relaxed))?;
+            let ready = candidate.ready.as_ref().filter(|_| candidate.token == current)?;
+            let frames: usize = ready.prefix.iter().map(|chunk| chunk.samples.len() / 2).sum();
+            Some(frames as u64 * 1000 / ready.prefix.front()?.rate as u64)
+        }
+
+        pub fn prepared(&mut self) {
+            self.decoded();
+            until("the next song is prepared", || self.prefix_ms().is_some());
+        }
+
+        pub fn discard_candidate(&self) {
+            let stale = self.shared.transition.lock().unwrap().discard();
+            drop(stale);
+        }
+
+        pub fn has_candidate(&self) -> bool {
+            self.shared.transition.lock().unwrap().candidate.is_some()
+        }
+
+        pub fn planned(&self) -> Option<usize> {
+            self.shared.transition.lock().unwrap().plan.as_ref().map(|plan| plan.index)
+        }
+
+        pub fn committed(&self) -> Option<usize> {
+            self.shared.transition.lock().unwrap().committed
+        }
+
+        pub fn hear_while_contended(&mut self, samples: usize) -> Vec<f32> {
+            let shared = self.shared.clone();
+            let _held = shared.transition.lock().unwrap();
+            self.hear(samples)
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    use super::fake::{LEAD, Listener, Shelf, Song, player, until};
+
+    fn playing_first_of(songs: &[(&str, Song)]) -> (Player, Listener, Arc<Shelf>) {
+        let shelf = Shelf::with(songs);
+        let player = player(&shelf, || {});
+        let mut listener = Listener::of(&player);
+        player.load(songs[0].0);
+        player.plan_next(Some((songs[1].0, 1)));
+        listener.prepared();
+        (player, listener, shelf)
+    }
+
+    #[test]
+    fn gapless_neighbouring_songs_join_without_a_silent_lost_or_doubled_sample() {
+        let (first, second) = (Song::ramp(1, 400), Song::ramp(2, 1200));
+        let (player, mut listener, shelf) = playing_first_of(&[("a", first), ("b", second)]);
+        let mut heard = listener.hear(LEAD + 800 + 600);
+        assert_eq!(listener.committed(), Some(1));
+        listener.decoded();
+        heard.extend(listener.hear(1800));
+        assert_eq!(heard[LEAD..], [first.samples(), second.samples()].concat());
+        assert!(!player.take_ended());
+        assert_eq!(listener.hear(1), [0.0]);
+        assert!(player.take_ended());
+        assert_eq!(player.take_committed(), Some(1));
+        assert_eq!((shelf.opens("a"), shelf.opens("b")), (1, 1));
+    }
+
+    #[test]
+    fn gapless_a_gain_change_at_the_boundary_ramps_without_a_click_or_dip() {
+        for (from, to) in [(0.5, 1.0), (1.0, 0.5)] {
+            let quiet = |gain| Song {
+                gain,
+                ..Song::level(1.0, 1000, 600)
+            };
+            let (_player, mut listener, _shelf) = playing_first_of(&[("a", quiet(from)), ("b", quiet(to))]);
+            let heard = listener.hear(LEAD + 1200 + 100);
+            let song = &heard[LEAD..];
+            assert!(song[..1200].iter().all(|sample| *sample == from));
+            assert!(song[1200..].iter().all(|sample| (from.min(to)..=from.max(to)).contains(sample)));
+            assert!(song.windows(2).all(|pair| (pair[1] - pair[0]).abs() <= 1.0 / 40.0 + 1e-6));
+            assert!(song[1200..].windows(2).all(|pair| (pair[1] - pair[0]) * (to - from) >= 0.0));
+            assert!(song[1200] != from && song[1299] == to);
+        }
+    }
+
+    fn opus_packets() -> (OpusStream, Vec<symphonia::core::formats::Packet>) {
+        let mut head = b"OpusHead".to_vec();
+        head.extend([1, 2]);
+        head.extend(312u16.to_le_bytes());
+        head.extend(48_000u32.to_le_bytes());
+        head.extend([0, 0, 0]);
+        let mut params = symphonia::core::codecs::CodecParameters::new();
+        params.with_extra_data(head.into_boxed_slice());
+        let silence = [0xfc, 0xff, 0xfe];
+        let packets = (0..3)
+            .map(|at| symphonia::core::formats::Packet::new_from_slice(0, at * 20, 20, &silence))
+            .collect();
+        (OpusStream::try_new(&params, &DecoderOptions::default()).unwrap(), packets)
+    }
+
+    #[test]
+    fn gapless_opus_pre_skip_is_trimmed_from_the_first_packet_only() {
+        let (mut decoder, packets) = opus_packets();
+        let frames: Vec<usize> = packets.iter().map(|packet| decoder.decode(packet).unwrap().frames()).collect();
+        assert_eq!(frames, [960 - 312, 960, 960]);
+        decoder.reset();
+        assert_eq!(decoder.decode(&packets[0]).unwrap().frames(), 960 - 312);
+    }
+
+    #[test]
+    fn gapless_priming_and_padding_are_trimmed_only_when_the_container_reports_them() {
+        let decode = |song: Song| {
+            let live = Arc::default();
+            let mut track = song.track("a", 0, StreamState::new(Arc::new(|| true)), &live);
+            let mut samples = Vec::new();
+            while let Some(chunk) = track.next_chunk(0).unwrap() {
+                samples.extend(chunk.samples);
+            }
+            samples
+        };
+        let plain = Song::ramp(1, 200);
+        let trimmed = Song {
+            priming: 21,
+            padding: 13,
+            ..plain
+        };
+        assert_eq!(decode(plain), plain.samples());
+        assert_eq!(decode(trimmed), plain.samples()[42..400 - 26]);
+    }
+
+    #[test]
+    fn gapless_songs_at_48000_and_44100_hz_both_keep_their_exact_length_through_the_mixer() {
+        for (first_rate, second_rate) in [(48_000, 44_100), (44_100, 48_000)] {
+            let first = Song::level(0.25, first_rate, first_rate as usize / 5);
+            let second = Song::level(0.5, second_rate, second_rate as usize * 3 / 5);
+            let (player, mut listener, _shelf) = playing_first_of(&[("a", first), ("b", second)]);
+            let (mixer, mut output) = rodio::mixer::mixer(2, 48_000);
+            let sink = rodio::Sink::connect_new(&mixer);
+            sink.append(listener.take_source());
+            let mut heard: Vec<f32> = output.by_ref().take(30_000).collect();
+            listener.decoded();
+            assert_eq!(player.take_committed(), Some(1));
+            heard.extend(output.by_ref().take(60_000));
+            let start = heard.iter().position(|sample| *sample != 0.0).unwrap();
+            let end = heard.iter().rposition(|sample| *sample != 0.0).unwrap();
+            let song = &heard[start..=end];
+            let count = |level: f32| song.iter().filter(|sample| (**sample - level).abs() < 1e-4).count();
+            assert!(count(0.25).abs_diff(19_200) <= 8, "first song: {}", count(0.25));
+            assert!(count(0.5).abs_diff(57_600) <= 48, "second song: {}", count(0.5));
+            assert!(song.iter().all(|sample| *sample != 0.0));
+            assert!(song.len().abs_diff(76_800) <= 48, "length: {}", song.len());
+        }
+    }
+
+    #[test]
+    fn gapless_a_released_output_keeps_the_candidate_and_the_promoted_prefix() {
+        let (first, second) = (Song::ramp(1, 400), Song::ramp(2, 1200));
+        let both = [first.samples(), second.samples()].concat();
+        for released_after in [350, 800, 1050] {
+            let (player, mut listener, shelf) = playing_first_of(&[("a", first), ("b", second)]);
+            listener.hear(LEAD + released_after);
+            listener.reconnect();
+            let resumed = listener.hear(if released_after == 800 { LEAD + 200 } else { 200 });
+            let resumed = &resumed[resumed.len() - 200..];
+            assert_eq!(resumed[40..], both[released_after + 40..released_after + 200]);
+            let rest = released_after + 200;
+            if rest < 800 {
+                assert_eq!(listener.hear(800 - rest + 600), both[rest..1400]);
+                listener.decoded();
+                assert_eq!(listener.hear(1800), both[1400..]);
+            } else {
+                listener.decoded();
+                assert_eq!(listener.hear(both.len() - rest), both[rest..]);
+            }
+            assert_eq!(player.take_committed(), Some(1));
+            assert_eq!(shelf.opens("b"), 1);
+        }
+    }
+
+    #[test]
+    fn gapless_repeated_cancel_pause_and_reconnect_keep_one_bounded_candidate_and_stay_idle() {
+        let song = Song::ramp(1, 600);
+        let (player, mut listener, shelf) = playing_first_of(&[("a", song), ("b", Song::ramp(2, 5000))]);
+        for round in 0..30 {
+            player.set_paused(round % 2 == 0);
+            listener.hear(LEAD + 100);
+            listener.reconnect();
+            player.seek(0);
+            if round % 3 == 0 {
+                player.plan_next(Some(("b", 1)));
+            }
+            assert!(shelf.live.load(Relaxed) <= 3, "live tracks: {}", shelf.live.load(Relaxed));
+        }
+        listener.prepared();
+        until("cancelled songs are gone", || shelf.live.load(Relaxed) == 2);
+        assert!(listener.prefix_ms().unwrap() <= PREFIX_MS + 50);
+        assert_eq!(listener.committed(), None);
+        let opened = shelf.opens("b");
+        player.set_paused(true);
+        listener.reconnect();
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!((shelf.opens("b"), shelf.live.load(Relaxed)), (opened, 2));
+        player.load("a");
+        until("the candidate is dropped with the song", || shelf.live.load(Relaxed) == 1);
+        assert!(!listener.has_candidate() && listener.planned().is_none());
+    }
 
     #[test]
     fn stale_preload_does_not_resolve_or_cache_a_stream() {

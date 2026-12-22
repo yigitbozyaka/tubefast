@@ -1,4 +1,5 @@
 use super::{Action, App, Load, Route, Words};
+use crate::app::Repeat;
 use crate::playback::{Playback, SleepChoice};
 use eframe::egui::{self, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Vec2, ViewportCommand};
 use std::collections::VecDeque;
@@ -16,6 +17,9 @@ const PAGE_LIMIT: Duration = Duration::from_secs(20);
 const SCREENSHOT_LIMIT: Duration = Duration::from_secs(10);
 const FRAMES_BETWEEN_STEPS: u32 = 3;
 const BENCH_SCROLL_STEP: f32 = 70.0;
+const HANDOFF_LIMIT: Duration = Duration::from_secs(60);
+const HANDOFF_FROM_END_MS: u64 = 12_000;
+const HANDOFF_HEARD_MS: u64 = 3_000;
 const BENCH_SCROLL_TURN_FRAMES: u32 = 40;
 const START_POINTER: Pos2 = Pos2::new(680.0, 430.0);
 
@@ -39,10 +43,47 @@ enum Step {
     Queue,
     Sleep(u64),
     Fill(usize),
+    Album(String),
+    Handoff(Disturbance),
     Shot(PathBuf),
     Bench { name: String, seconds: f32, scrolling: bool },
     Rss,
     Mark(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Disturbance {
+    None,
+    Next,
+    SeekBack,
+    Edit,
+}
+
+impl Disturbance {
+    fn parse(word: &str) -> Option<Self> {
+        match word {
+            "" => Some(Self::None),
+            "next" => Some(Self::Next),
+            "seek" => Some(Self::SeekBack),
+            "edit" => Some(Self::Edit),
+            _ => None,
+        }
+    }
+
+    fn before_end_ms(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Next => 3_000,
+            Self::SeekBack => 2_000,
+            Self::Edit => 5_000,
+        }
+    }
+}
+
+struct Handoff {
+    first: Option<usize>,
+    duration_ms: u64,
+    disturbed: bool,
 }
 
 fn number(word: Option<&str>, line: &str) -> Result<f32, String> {
@@ -79,6 +120,8 @@ fn parse_line(line: &str) -> Result<Step, String> {
         "queue" => Step::Queue,
         "sleep" => Step::Sleep(number(words.next(), line)? as u64),
         "fill" => Step::Fill(number(words.next(), line)? as usize),
+        "album" if !rest.is_empty() => Step::Album(rest.to_owned()),
+        "handoff" => Step::Handoff(Disturbance::parse(rest).ok_or_else(|| format!("unknown handoff in '{line}'"))?),
         "shot" if !rest.is_empty() => Step::Shot(PathBuf::from(rest)),
         "bench" => Step::Bench {
             name: words.next().ok_or_else(|| format!("bench needs a name in '{line}'"))?.to_owned(),
@@ -146,6 +189,7 @@ pub struct Capture {
     zoom: f32,
     samples: Option<Vec<f32>>,
     bench_file: Option<PathBuf>,
+    handoff: Option<Handoff>,
 }
 
 impl Capture {
@@ -167,6 +211,7 @@ impl Capture {
                 zoom: 1.0,
                 samples: None,
                 bench_file: std::env::var_os(BENCH_VARIABLE).map(PathBuf::from),
+                handoff: None,
             }),
             Err(error) => {
                 eprintln!("capture: cannot use script {}: {error}", path.to_string_lossy());
@@ -239,6 +284,73 @@ impl Capture {
             || app.art.loading()
             || app.player.loading()
             || matches!(app.lyrics, Some((_, Words::Loading)))
+    }
+
+    fn play_album(&self, query: &str, app: &mut App, playback: &mut Playback) {
+        let album = app.yt.search(query).ok().and_then(|page| {
+            let mut items = page.sections.into_iter().flat_map(|section| section.items);
+            items.find(|item| item.browse_id.starts_with("MPRE"))
+        });
+        let songs = album
+            .and_then(|album| app.yt.browse(&album.browse_id, &|_| {}).ok())
+            .map(|page| page.songs())
+            .unwrap_or_default();
+        if songs.len() < 2 {
+            eprintln!("capture: no album for '{query}'");
+            return;
+        }
+        if playback.shuffle() {
+            app.apply(Action::ToggleShuffle, playback);
+        }
+        while playback.repeat() != Repeat::Off {
+            app.apply(Action::CycleRepeat, playback);
+        }
+        app.apply(Action::Play(songs, 0), playback);
+    }
+
+    fn follow_handoff(&mut self, disturbance: Disturbance, app: &mut App, playback: &mut Playback) -> Progress {
+        let (position_ms, duration_ms) = (app.player.position_ms(), app.player.duration_ms());
+        let Some(handoff) = &mut self.handoff else {
+            if !app.player.loading() && duration_ms > HANDOFF_FROM_END_MS && position_ms > 0 {
+                self.handoff = Some(Handoff {
+                    first: playback.current(),
+                    duration_ms,
+                    disturbed: false,
+                });
+                app.apply(Action::Seek(duration_ms - HANDOFF_FROM_END_MS), playback);
+            }
+            return Progress::Continue;
+        };
+        if playback.current() != handoff.first {
+            if position_ms < HANDOFF_HEARD_MS || app.player.loading() {
+                return Progress::Continue;
+            }
+            let now = playback.current().and_then(|current| playback.queue().get(current));
+            let line = format!(
+                "handoff {disturbance:?}: now playing index {:?} '{}'",
+                playback.current(),
+                now.map_or("", |item| item.title.as_str())
+            );
+            self.handoff = None;
+            self.report(&line);
+            return Progress::Done;
+        }
+        let due = disturbance != Disturbance::None && position_ms + disturbance.before_end_ms() >= handoff.duration_ms;
+        if due && !std::mem::replace(&mut handoff.disturbed, true) {
+            let back_to = handoff.duration_ms - HANDOFF_FROM_END_MS;
+            match disturbance {
+                Disturbance::Next => app.apply(Action::Next, playback),
+                Disturbance::SeekBack => app.apply(Action::Seek(back_to), playback),
+                Disturbance::Edit => {
+                    if let Some(item) = playback.queue().get(3).cloned() {
+                        app.apply(Action::PlayNext(item), playback);
+                    }
+                }
+                Disturbance::None => {}
+            }
+            self.report(&format!("handoff {disturbance:?}: pressed at {position_ms} ms of {duration_ms} ms"));
+        }
+        Progress::Continue
     }
 
     fn advance(&mut self, running: &mut Running, app: &mut App, ctx: &egui::Context, playback: &mut Playback) -> Progress {
@@ -394,6 +506,17 @@ impl Capture {
                 let songs: Vec<_> = app.saved.queue.iter().cloned().cycle().take(*count).collect();
                 if !songs.is_empty() {
                     app.apply(Action::Play(songs, 0), playback);
+                }
+            }
+            Step::Album(query) => self.play_album(query, app, playback),
+            Step::Handoff(disturbance) => {
+                let disturbance = *disturbance;
+                if waited < HANDOFF_LIMIT {
+                    if let Progress::Continue = self.follow_handoff(disturbance, app, playback) {
+                        return Progress::Continue;
+                    }
+                } else {
+                    self.report(&format!("handoff {disturbance:?}: timed out"));
                 }
             }
             Step::Shot(path) => {
