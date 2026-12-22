@@ -1811,8 +1811,11 @@ impl App {
 
     pub fn step_unseen(&mut self) -> (bool, bool) {
         let playback = self.playback.clone();
+        let reopened = self.speaker.poll_default_device();
         let mut playback = playback.lock().unwrap();
-        self.speaker.follow_default_device(&mut playback.player);
+        if let Some(reopened) = reopened {
+            self.speaker.install(reopened, &mut playback.player);
+        }
         self.sync(&mut playback);
         self.drain(&mut playback);
         let layered = hotkeys::layer_overlay();
@@ -1927,8 +1930,11 @@ impl eframe::App for App {
         }
         self.art.begin_frame(ctx);
         let playback = self.playback.clone();
+        let reopened = self.speaker.poll_default_device();
         let mut playback = playback.lock().unwrap();
-        self.speaker.follow_default_device(&mut playback.player);
+        if let Some(reopened) = reopened {
+            self.speaker.install(reopened, &mut playback.player);
+        }
         self.sync(&mut playback);
         if let Some(after) = self.drain(&mut playback) {
             ctx.request_repaint_after(after);

@@ -1079,6 +1079,7 @@ fn audio(response: &Value) -> Option<Stream> {
     let formats = response["streamingData"]["adaptiveFormats"]
         .as_array()
         .filter(|_| playable(response))?;
+    let has_length = |format: &Value| declared_length(format) > 0;
     let preferred = formats
         .iter()
         .filter(|format| matches!(format["itag"].as_u64(), Some(OPUS_ITAG | AAC_ITAG)) && format["url"].is_string())
@@ -1089,6 +1090,7 @@ fn audio(response: &Value) -> Option<Stream> {
                 .as_str()
                 .is_some_and(|name| name.to_lowercase().ends_with(" original"));
             (
+                has_length(format),
                 content.as_deref() == Some("original") || named_original,
                 !content.is_some_and(|kind| kind.starts_with("dubbed")),
                 track["audioIsDefault"] == true,
@@ -1098,17 +1100,30 @@ fn audio(response: &Value) -> Option<Stream> {
         let format = formats
             .iter()
             .find(|format| format["itag"].as_u64() == Some(itag) && format["audioTrack"]["id"] == preferred["audioTrack"]["id"])?;
-        let number = |key: &str| format[key].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
         Some(Stream {
             url: format["url"].as_str()?.to_owned(),
-            len: number("contentLength"),
-            duration_ms: number("approxDurationMs"),
+            len: declared_length(format),
+            duration_ms: format["approxDurationMs"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
             opus: itag == OPUS_ITAG,
             fallback: None,
         })
     };
-    let aac = find(AAC_ITAG);
-    match find(OPUS_ITAG) {
+    choose_stream(find(OPUS_ITAG), find(AAC_ITAG))
+}
+
+fn declared_length(format: &Value) -> u64 {
+    format["contentLength"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)
+}
+
+fn choose_stream(opus: Option<Stream>, aac: Option<Stream>) -> Option<Stream> {
+    let sized = |stream: &Stream| stream.len > 0;
+    let any_sized = opus.as_ref().is_some_and(sized) || aac.as_ref().is_some_and(sized);
+    let (opus, aac) = if any_sized {
+        (opus.filter(sized), aac.filter(sized))
+    } else {
+        (opus, aac)
+    };
+    match opus {
         Some(opus) => Some(Stream {
             fallback: aac.map(Box::new),
             ..opus
@@ -2172,5 +2187,26 @@ mod tests {
         } } }] } } });
         assert!(normalize_library_items(parse_page(&empty), LibrarySource::Artists).is_empty());
         assert_eq!(continuation(&empty), None);
+    }
+
+    #[test]
+    fn audio_skips_formats_without_a_usable_length_when_another_has_one() {
+        let format = |itag: u64, length: Option<&str>| {
+            let mut format = json!({ "itag": itag, "url": format!("https://x/{itag}") });
+            if let Some(length) = length {
+                format["contentLength"] = json!(length);
+            }
+            format
+        };
+        let response =
+            |formats: Vec<Value>| json!({ "playabilityStatus": { "status": "OK" }, "streamingData": { "adaptiveFormats": formats } });
+        let missing_opus = audio(&response(vec![format(OPUS_ITAG, None), format(AAC_ITAG, Some("10"))])).unwrap();
+        assert!(!missing_opus.opus && missing_opus.len == 10 && missing_opus.fallback.is_none());
+        let zero_aac = audio(&response(vec![format(OPUS_ITAG, Some("20")), format(AAC_ITAG, Some("0"))])).unwrap();
+        assert!(zero_aac.opus && zero_aac.len == 20 && zero_aac.fallback.is_none());
+        let both = audio(&response(vec![format(OPUS_ITAG, Some("20")), format(AAC_ITAG, Some("10"))])).unwrap();
+        assert!(both.opus && both.fallback.is_some_and(|aac| aac.len == 10));
+        let neither = audio(&response(vec![format(OPUS_ITAG, None), format(AAC_ITAG, None)])).unwrap();
+        assert!(neither.opus && neither.fallback.is_some());
     }
 }

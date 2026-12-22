@@ -5929,7 +5929,7 @@ fn player_bar(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Scrub {
     ui.painter()
         .circle_filled(center, 20.0 + lift - pressed, if active { TEXT } else { veil(0.14) });
     let failed = app.player.failed() && !app.player.loading();
-    if app.player.loading() {
+    if app.player.loading() && app.playing() {
         egui::Spinner::new()
             .color(PANEL)
             .paint_at(ui, Rect::from_center_size(center, Vec2::splat(18.0)));

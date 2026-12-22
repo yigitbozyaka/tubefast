@@ -1,7 +1,7 @@
 use crate::app::{Action, Repeat, Saved};
 use crate::player::Player;
 use crate::ytm::{Client, Item};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -71,6 +71,7 @@ pub struct Playback {
     problem: Option<String>,
     unavailable: HashSet<String>,
     backwards: bool,
+    unshuffled_at: Option<usize>,
     version: u64,
     yt: Arc<Client>,
     signals: Sender<Signal>,
@@ -111,6 +112,7 @@ impl Playback {
             problem: None,
             unavailable: HashSet::new(),
             backwards: false,
+            unshuffled_at: None,
             version: 0,
             yt,
             signals,
@@ -170,6 +172,11 @@ impl Playback {
         self.version += 1;
     }
 
+    fn edited(&mut self) {
+        self.changed();
+        self.preload_next();
+    }
+
     fn playing(&self) -> bool {
         self.current.is_some() && !self.player.paused()
     }
@@ -227,21 +234,20 @@ impl Playback {
 
     pub fn play(&mut self, items: Vec<Item>, index: usize) -> Option<Replaced> {
         self.unavailable.clear();
-        let chosen = items.get(index).map(|item| item.video_id.clone()).unwrap_or_default();
+        let mut at = selected_song(&items, index);
         let songs: Vec<Item> = items.into_iter().filter(Item::is_song).collect();
         let before = std::mem::replace(&mut self.queue, songs);
         let before_unshuffled = std::mem::take(&mut self.unshuffled);
         let upcoming = self.current.map_or(0, |current| current + 1);
-        let same_list =
-            before.len() == self.queue.len() && before.iter().all(|old| self.queue.iter().any(|new| new.video_id == old.video_id));
         let mut replaced = None;
-        if self.curated && upcoming < before.len() && !same_list {
+        if self.curated && upcoming < before.len() && !same_songs(&before, &self.queue) {
             replaced = Some((before, self.current, self.position_ms(), before_unshuffled));
         }
         self.curated = self.queue.len() > 1;
-        let mut at = self.queue.iter().position(|item| item.video_id == chosen).unwrap_or(0);
+        let mut unshuffled_at = None;
         if self.shuffle && !self.queue.is_empty() {
             self.unshuffled = self.queue.clone();
+            unshuffled_at = Some(at);
             self.queue.swap(0, at);
             at = 0;
             shuffle(&mut self.queue[1..]);
@@ -249,12 +255,20 @@ impl Playback {
         self.radio_seed.clear();
         self.changed();
         self.play_index(at);
+        self.unshuffled_at = unshuffled_at;
         replaced
     }
 
     pub fn play_index(&mut self, index: usize) {
+        if let Some(item) = self.commit_track(index) {
+            self.player.load(&item.video_id);
+            self.preload_next();
+        }
+    }
+
+    fn commit_track(&mut self, index: usize) -> Option<Item> {
         if index >= self.queue.len() {
-            return;
+            return None;
         }
         let going_back = self.current.is_some_and(|current| index < current);
         let played = if self.repeat == Repeat::All || going_back {
@@ -267,12 +281,9 @@ impl Playback {
         let item = self.queue[index].clone();
         self.resume_at = None;
         self.backwards = false;
+        self.unshuffled_at = None;
         self.current = Some(index);
         self.changed();
-        self.player.load(&item.video_id);
-        if let Some(next) = self.queue.get(index + 1) {
-            self.player.preload(&next.video_id);
-        }
         if index + RADIO_MARGIN >= self.queue.len() && self.radio_seed != item.video_id {
             self.radio_seed = item.video_id.clone();
             let (yt, signals, seed) = (self.yt.clone(), self.signals.clone(), item.video_id.clone());
@@ -282,15 +293,14 @@ impl Playback {
                 }
             });
         }
-        self.started.push(item);
+        self.started.push(item.clone());
+        Some(item)
     }
 
     fn add_radio(&mut self, seed: &str, items: Vec<Item>) {
         if seed != self.radio_seed {
             return;
         }
-        let upcoming = self.current.map_or(0, |current| current + 1);
-        let had_next = upcoming < self.queue.len();
         for item in items {
             if !self.queue.iter().any(|queued| queued.video_id == item.video_id) {
                 if !self.unshuffled.is_empty() {
@@ -299,10 +309,7 @@ impl Playback {
                 self.queue.push(item);
             }
         }
-        if let (false, Some(next)) = (had_next, self.queue.get(upcoming)) {
-            self.player.preload(&next.video_id);
-        }
-        self.changed();
+        self.edited();
     }
 
     fn next(&mut self, automatic: bool) {
@@ -329,19 +336,19 @@ impl Playback {
     }
 
     fn toggle(&mut self) {
-        match (self.current, self.resume_at) {
-            (Some(_), _) if self.player.loading() => {}
-            (Some(current), None) if self.player.failed() => {
+        let plan = toggle_plan(self.current.is_some(), self.resume_at, self.player.loading(), self.player.failed());
+        match (plan, self.current) {
+            (Toggle::Retry, Some(current)) => {
                 let position = self.player.position_ms();
                 self.play_index(current);
                 self.player.seek(position);
             }
-            (Some(current), Some(position)) => {
+            (Toggle::Resume(position), Some(current)) => {
                 self.play_index(current);
                 self.player.seek(position);
             }
-            (Some(_), None) => self.player.set_paused(!self.player.paused()),
-            (None, _) => {}
+            (Toggle::Flip, _) => self.player.set_paused(!self.player.paused()),
+            _ => {}
         }
     }
 
@@ -356,7 +363,7 @@ impl Playback {
             self.unshuffled.insert(after, item.clone());
         }
         self.queue.insert(at, item);
-        self.changed();
+        self.edited();
         if self.current.is_none() {
             self.play_index(0);
         }
@@ -368,7 +375,7 @@ impl Playback {
             self.unshuffled.push(item.clone());
         }
         self.queue.push(item);
-        self.changed();
+        self.edited();
         if self.current.is_none() {
             self.play_index(0);
         }
@@ -383,7 +390,7 @@ impl Playback {
             if let Some(current) = self.current.as_mut().filter(|current| index < **current) {
                 *current -= 1;
             }
-            self.changed();
+            self.edited();
         }
     }
 
@@ -397,7 +404,7 @@ impl Playback {
             let upcoming = self.current.map_or(0, |current| current + 1).min(self.queue.len());
             shuffle(&mut self.queue[upcoming..]);
         }
-        self.changed();
+        self.edited();
     }
 
     pub fn restore(&mut self, (queue, current, position, unshuffled): Replaced) {
@@ -408,7 +415,7 @@ impl Playback {
             (true, false) => unshuffled,
         };
         self.curated = true;
-        self.changed();
+        self.edited();
         if let Some(current) = current {
             self.play_index(current);
             self.player.seek(position);
@@ -424,27 +431,34 @@ impl Playback {
         } else {
             self.restore_order();
         }
-        self.preload_next();
-        self.changed();
+        self.unshuffled_at = self.shuffle.then_some(self.current).flatten();
+        self.edited();
     }
 
     fn restore_order(&mut self) {
         let order = std::mem::take(&mut self.unshuffled);
-        let playing = self
-            .current
-            .and_then(|current| self.queue.get(current))
-            .map(|item| item.video_id.clone());
-        let found = playing.map(|id| order.iter().position(|item| item.video_id == id));
+        let playing = self.current.and_then(|current| self.queue.get(current));
+        let found = playing.map(|playing| {
+            let played = self.queue[..=self.current.unwrap_or_default()]
+                .iter()
+                .filter(|item| item.video_id == playing.video_id)
+                .count();
+            occurrence_in(&order, &playing.video_id, self.unshuffled_at, played)
+        });
         if order.is_empty() || found == Some(None) {
             return;
         }
         self.current = found.flatten().or(self.current);
+        self.unshuffled_at = None;
         self.queue = order;
     }
 
     fn preload_next(&self) {
-        if let Some(next) = self.current.and_then(|current| self.queue.get(current + 1)) {
-            self.player.preload(&next.video_id);
+        let Some(current) = self.current else { return };
+        if let Some(next) = automatic_successor(self.queue.len(), current, self.repeat).filter(|next| *next != current)
+            && let Some(item) = self.queue.get(next)
+        {
+            self.player.preload(&item.video_id);
         }
     }
 
@@ -454,19 +468,77 @@ impl Playback {
             Repeat::All => Repeat::One,
             Repeat::One => Repeat::Off,
         };
-        self.changed();
+        self.edited();
     }
 
     pub fn reorder(&mut self, from: usize, gap: usize) {
         let upcoming = self.current.map_or(0, |current| current + 1);
         if reorder(&mut self.queue, upcoming, from, gap) {
             self.curated = true;
-            if from == upcoming || gap == upcoming {
-                self.player.preload(&self.queue[upcoming].video_id);
-            }
-            self.changed();
+            self.edited();
         }
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum Toggle {
+    Ignore,
+    Flip,
+    Retry,
+    Resume(u64),
+}
+
+fn toggle_plan(has_current: bool, resume_at: Option<u64>, loading: bool, failed: bool) -> Toggle {
+    match (has_current, resume_at) {
+        (false, _) => Toggle::Ignore,
+        (true, _) if loading => Toggle::Flip,
+        (true, None) if failed => Toggle::Retry,
+        (true, Some(position)) => Toggle::Resume(position),
+        (true, None) => Toggle::Flip,
+    }
+}
+
+fn automatic_successor(len: usize, current: usize, repeat: Repeat) -> Option<usize> {
+    match repeat {
+        Repeat::One if current < len => Some(current),
+        _ if current + 1 < len => Some(current + 1),
+        Repeat::All if len > 0 => Some(0),
+        _ => None,
+    }
+}
+
+fn selected_song(items: &[Item], index: usize) -> usize {
+    match items.get(index) {
+        Some(item) if item.is_song() => items[..index].iter().filter(|before| before.is_song()).count(),
+        _ => 0,
+    }
+}
+
+fn same_songs(before: &[Item], after: &[Item]) -> bool {
+    if before.len() != after.len() {
+        return false;
+    }
+    let mut counts: HashMap<&str, isize> = HashMap::new();
+    for item in before {
+        *counts.entry(item.video_id.as_str()).or_default() += 1;
+    }
+    for item in after {
+        *counts.entry(item.video_id.as_str()).or_default() -= 1;
+    }
+    counts.values().all(|count| *count == 0)
+}
+
+fn occurrence_in(order: &[Item], video_id: &str, hint: Option<usize>, played: usize) -> Option<usize> {
+    if let Some(hint) = hint.filter(|hint| order.get(*hint).is_some_and(|item| item.video_id == video_id)) {
+        return Some(hint);
+    }
+    let mut matches = order
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.video_id == video_id)
+        .map(|(at, _)| at);
+    let first = matches.clone().next();
+    matches.nth(played.saturating_sub(1)).or(first)
 }
 
 fn next_available(queue: &[Item], current: usize, repeat: Repeat, unavailable: &HashSet<String>, backwards: bool) -> Option<usize> {
@@ -798,5 +870,86 @@ mod tests {
         playback.remove(2);
         assert_eq!(order(playback.queue()), "acde");
         assert_eq!(playing(&playback), "d");
+    }
+
+    #[test]
+    fn pause_while_loading_is_remembered_but_a_restored_queue_still_resumes() {
+        assert_eq!(toggle_plan(true, None, true, false), Toggle::Flip);
+        assert_eq!(toggle_plan(true, None, false, false), Toggle::Flip);
+        assert_eq!(toggle_plan(true, None, false, true), Toggle::Retry);
+        assert_eq!(toggle_plan(true, Some(4000), false, false), Toggle::Resume(4000));
+        assert_eq!(toggle_plan(false, None, true, false), Toggle::Ignore);
+    }
+
+    #[test]
+    fn the_automatic_successor_follows_repeat_and_the_end_of_the_queue() {
+        assert_eq!(automatic_successor(3, 0, Repeat::Off), Some(1));
+        assert_eq!(automatic_successor(3, 2, Repeat::Off), None);
+        assert_eq!(automatic_successor(3, 2, Repeat::All), Some(0));
+        assert_eq!(automatic_successor(3, 1, Repeat::One), Some(1));
+        assert_eq!(automatic_successor(0, 0, Repeat::All), None);
+    }
+
+    #[test]
+    fn a_duplicate_song_plays_the_occurrence_that_was_clicked() {
+        let mut items = songs("abcab");
+        items.insert(2, Item::default());
+        assert_eq!(selected_song(&items, 4), 3);
+        assert_eq!(selected_song(&items, 1), 1);
+        assert_eq!(selected_song(&items, 2), 0);
+        let (mut playback, _inbox) = silent_playback(&Saved::default());
+        playback.play(songs("abcab"), 3);
+        assert_eq!(playback.current(), Some(3));
+        let shuffled = Saved {
+            shuffle: true,
+            ..Saved::default()
+        };
+        let (mut playback, _inbox) = silent_playback(&shuffled);
+        playback.play(songs("abcab"), 3);
+        assert_eq!(playing(&playback), "a");
+        playback.toggle_shuffle();
+        assert_eq!(order(playback.queue()), "abcab");
+        assert_eq!(playback.current(), Some(3));
+    }
+
+    #[test]
+    fn shuffling_and_unshuffling_keeps_the_playing_duplicate() {
+        let (mut playback, _inbox) = silent_playback(&Saved::default());
+        playback.play(songs("abcab"), 3);
+        playback.toggle_shuffle();
+        playback.toggle_shuffle();
+        assert_eq!(order(playback.queue()), "abcab");
+        assert_eq!(playback.current(), Some(3));
+    }
+
+    #[test]
+    fn the_same_list_respects_how_often_a_song_appears() {
+        assert!(same_songs(&songs("abca"), &songs("aabc")));
+        assert!(!same_songs(&songs("abca"), &songs("abcb")));
+        assert!(!same_songs(&songs("abc"), &songs("abca")));
+        let many: String = std::iter::repeat_n('a', 20_000).collect();
+        assert!(same_songs(&songs(&many), &songs(&many)));
+    }
+
+    #[test]
+    fn the_occurrence_search_prefers_a_valid_hint_then_the_played_count() {
+        let order = songs("abcab");
+        assert_eq!(occurrence_in(&order, "a", Some(3), 1), Some(3));
+        assert_eq!(occurrence_in(&order, "a", Some(1), 1), Some(0));
+        assert_eq!(occurrence_in(&order, "a", None, 2), Some(3));
+        assert_eq!(occurrence_in(&order, "a", None, 3), Some(0));
+        assert_eq!(occurrence_in(&order, "z", None, 1), None);
+    }
+
+    #[test]
+    fn committing_a_track_does_not_start_the_player() {
+        let (mut playback, _inbox) = silent_playback(&Saved::default());
+        playback.queue = songs("abc");
+        let item = playback.commit_track(1).unwrap();
+        assert_eq!(item.video_id, "b");
+        assert_eq!(playback.current(), Some(1));
+        assert_eq!(order(&playback.take_started()), "b");
+        assert!(playback.commit_track(9).is_none());
+        assert!(!playback.player.loading());
     }
 }

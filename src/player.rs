@@ -40,6 +40,7 @@ fn retry_delay(retry: u32) -> Option<Duration> {
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
+type Gate = Arc<dyn Fn() -> bool + Send + Sync>;
 type Chunks = Arc<Mutex<Receiver<Chunk>>>;
 type Urls = Arc<Mutex<HashMap<String, (Instant, ytm::Stream)>>>;
 
@@ -58,6 +59,68 @@ struct Shared {
     error: Mutex<Option<ytm::StreamError>>,
 }
 
+struct StreamState {
+    cancelled: AtomicBool,
+    buffered: AtomicU32,
+    duration_ms: AtomicU64,
+    current: Gate,
+}
+
+impl StreamState {
+    fn new(current: Gate) -> Arc<Self> {
+        Arc::new(Self {
+            cancelled: AtomicBool::new(false),
+            buffered: AtomicU32::new(0),
+            duration_ms: AtomicU64::new(0),
+            current,
+        })
+    }
+
+    fn live(&self) -> bool {
+        !self.cancelled.load(Relaxed) && (self.current)()
+    }
+}
+
+struct Recovery {
+    attempts: u32,
+    from_ms: Option<u64>,
+}
+
+impl Recovery {
+    fn new() -> Self {
+        Self {
+            attempts: 0,
+            from_ms: None,
+        }
+    }
+
+    fn begin(&mut self, from_ms: u64) -> bool {
+        if self.attempts >= LOAD_RETRIES {
+            return false;
+        }
+        self.attempts += 1;
+        self.from_ms = Some(from_ms);
+        true
+    }
+
+    fn played(&mut self, start_ms: u64) {
+        if self.from_ms.is_some_and(|from| start_ms >= from + RECOVERED_AFTER_MS) {
+            self.reset();
+        }
+    }
+
+    fn reset(&mut self) {
+        (self.attempts, self.from_ms) = (0, None);
+    }
+}
+
+fn bump_epoch(epoch: &AtomicU64, known: u64) -> u64 {
+    match epoch.compare_exchange(known, known + 1, Relaxed, Relaxed) {
+        Ok(_) => known + 1,
+        Err(actual) => actual,
+    }
+}
+
 struct Chunk {
     samples: Vec<f32>,
     start_ms: u64,
@@ -72,7 +135,11 @@ enum Cmd {
         video_id: String,
         generation: u64,
         epoch: u64,
-        resume_ms: Option<u64>,
+        retry: u32,
+    },
+    Reopen {
+        video_id: String,
+        generation: u64,
         retry: u32,
     },
     Opened(Track),
@@ -104,13 +171,11 @@ struct Fetch {
     changed: Condvar,
     len: u64,
     failed: AtomicBool,
-    cancelled: AtomicBool,
-    generation: u64,
-    shared: Arc<Shared>,
+    state: Arc<StreamState>,
 }
 
 impl Fetch {
-    fn start(yt: &ytm::Client, url: String, len: u64, generation: u64, shared: Arc<Shared>) -> Arc<Fetch> {
+    fn start(yt: &ytm::Client, url: String, len: u64, state: Arc<StreamState>) -> Arc<Fetch> {
         let (agent, user_agent) = (yt.agent.clone(), yt.player_agent());
         let window = Window {
             bytes: VecDeque::with_capacity(len.min(WINDOW_BYTES) as usize),
@@ -121,9 +186,7 @@ impl Fetch {
             changed: Condvar::new(),
             len,
             failed: AtomicBool::new(false),
-            cancelled: AtomicBool::new(false),
-            generation,
-            shared,
+            state,
         });
         let worker = fetch.clone();
         std::thread::spawn(move || {
@@ -135,7 +198,7 @@ impl Fetch {
     }
 
     fn current(&self) -> bool {
-        self.shared.generation.load(Relaxed) == self.generation && !self.cancelled.load(Relaxed)
+        self.state.live()
     }
 
     fn next_range(&self) -> Option<u64> {
@@ -179,10 +242,10 @@ impl Fetch {
                     if read == 0 || !self.current() {
                         break;
                     }
-                    self.window.lock().unwrap().bytes.extend(&block[..read]);
                     at += read as u64;
+                    self.state.buffered.store((at * 1000 / self.len) as u32, Relaxed);
+                    self.window.lock().unwrap().bytes.extend(&block[..read]);
                     self.changed.notify_all();
-                    self.shared.buffered.store((at * 1000 / self.len) as u32, Relaxed);
                 }
             }
             if at > from {
@@ -207,7 +270,7 @@ struct Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        self.fetch.cancelled.store(true, Relaxed);
+        self.fetch.state.cancelled.store(true, Relaxed);
         self.fetch.changed.notify_all();
     }
 }
@@ -277,36 +340,31 @@ struct Track {
     buffer: Option<SampleBuffer<f32>>,
     trim_ms: Option<u64>,
     finished: bool,
+    state: Arc<StreamState>,
 }
 
 impl Track {
-    fn open(yt: &ytm::Client, urls: &Urls, video_id: &str, generation: u64, shared: &Arc<Shared>) -> Result<Track, String> {
-        Self::open_if(yt, urls, video_id, generation, shared, &|| true)
+    fn open(yt: &ytm::Client, urls: &Urls, video_id: &str, generation: u64) -> Result<Track, String> {
+        Self::open_if(yt, urls, video_id, generation, &(Arc::new(|| true) as Gate))
             .map_err(|error| error.message)?
             .ok_or_else(|| "Stream resolution was cancelled".to_owned())
     }
 
-    fn open_if(
-        yt: &ytm::Client,
-        urls: &Urls,
-        video_id: &str,
-        generation: u64,
-        shared: &Arc<Shared>,
-        current: &impl Fn() -> bool,
-    ) -> Result<Option<Track>, ytm::StreamError> {
-        let Some(mut stream) = resolve_if(yt, urls, video_id, current)? else {
+    fn open_if(yt: &ytm::Client, urls: &Urls, video_id: &str, generation: u64, gate: &Gate) -> Result<Option<Track>, ytm::StreamError> {
+        let current = || gate();
+        let Some(mut stream) = resolve_if(yt, urls, video_id, &current)? else {
             return Ok(None);
         };
         if !current() {
             return Ok(None);
         }
         let fallback = stream.fallback.take();
-        match Self::open_stream(yt, stream, video_id, generation, shared) {
+        match Self::open_stream(yt, stream, video_id, generation, StreamState::new(gate.clone())) {
             Ok(track) if current() => Ok(Some(track)),
             Ok(_) => Ok(None),
             Err(_) if !current() => Ok(None),
             Err(message) => match fallback {
-                Some(aac) if current() => Self::open_stream(yt, *aac, video_id, generation, shared)
+                Some(aac) if current() => Self::open_stream(yt, *aac, video_id, generation, StreamState::new(gate.clone()))
                     .map(Some)
                     .map_err(Into::into),
                 Some(_) => Ok(None),
@@ -315,7 +373,13 @@ impl Track {
         }
     }
 
-    fn open_stream(yt: &ytm::Client, stream: ytm::Stream, video_id: &str, generation: u64, shared: &Arc<Shared>) -> Result<Track, String> {
+    fn open_stream(
+        yt: &ytm::Client,
+        stream: ytm::Stream,
+        video_id: &str,
+        generation: u64,
+        state: Arc<StreamState>,
+    ) -> Result<Track, String> {
         let ytm::Stream {
             url,
             len,
@@ -323,11 +387,9 @@ impl Track {
             opus,
             ..
         } = stream;
-        if shared.generation.load(Relaxed) == generation {
-            shared.duration_ms.store(duration_ms, Relaxed);
-        }
+        state.duration_ms.store(duration_ms, Relaxed);
         let seekable = Arc::new(AtomicBool::new(false));
-        let fetch = Fetch::start(yt, url, len, generation, shared.clone());
+        let fetch = Fetch::start(yt, url, len, state.clone());
         let reader = Reader {
             fetch,
             at: 0,
@@ -361,6 +423,7 @@ impl Track {
             buffer: None,
             trim_ms: None,
             finished: false,
+            state,
         })
     }
 
@@ -412,11 +475,10 @@ impl Track {
         }
     }
 
-    fn seek(&mut self, ms: u64) {
+    fn seek(&mut self, ms: u64) -> Result<(), String> {
         let from = ms.saturating_sub(PRE_ROLL_MS);
         let time = Time::new(from / 1000, (from % 1000) as f64 / 1000.0);
-        if self
-            .format
+        self.format
             .seek(
                 SeekMode::Accurate,
                 SeekTo::Time {
@@ -424,13 +486,19 @@ impl Track {
                     track_id: Some(self.id),
                 },
             )
-            .is_ok()
-        {
-            self.decoder.reset();
-            self.trim_ms = self.time_base.map(|_| ms);
-            self.finished = false;
-        }
+            .map_err(|error| error.to_string())?;
+        self.decoder.reset();
+        self.trim_ms = self.time_base.map(|_| ms);
+        self.finished = false;
+        Ok(())
     }
+}
+
+fn cached(urls: &Urls, video_id: &str) -> bool {
+    urls.lock()
+        .unwrap()
+        .get(video_id)
+        .is_some_and(|(at, _)| at.elapsed() < URL_LIFETIME)
 }
 
 fn resolve_if(yt: &ytm::Client, urls: &Urls, video_id: &str, current: &impl Fn() -> bool) -> Result<Option<ytm::Stream>, ytm::StreamError> {
@@ -548,6 +616,70 @@ impl rodio::Source for PcmSource {
     }
 }
 
+fn spawn_open(
+    video_id: String,
+    generation: u64,
+    retry: u32,
+    shared: &Arc<Shared>,
+    replies: &Sender<Cmd>,
+    yt: &Arc<ytm::Client>,
+    urls: &Urls,
+) {
+    let (replies, shared, yt, urls) = (replies.clone(), shared.clone(), yt.clone(), urls.clone());
+    std::thread::spawn(move || {
+        let gate: Gate = {
+            let shared = shared.clone();
+            Arc::new(move || shared.generation.load(Relaxed) == generation)
+        };
+        let mut attempt = retry;
+        let opened = loop {
+            if !gate() {
+                return;
+            }
+            if let Some(delay) = retry_delay(attempt) {
+                std::thread::sleep(delay);
+                if !gate() {
+                    return;
+                }
+            }
+            let opened = Track::open_if(&yt, &urls, &video_id, generation, &gate).or_else(|message| {
+                if message.unavailable {
+                    return Err(message);
+                }
+                urls.lock().unwrap().remove(&video_id);
+                if gate() && yt.refresh_clients() {
+                    Track::open_if(&yt, &urls, &video_id, generation, &gate)
+                } else {
+                    Err(message)
+                }
+            });
+            attempt += 1;
+            if opened.is_ok() || opened.as_ref().is_err_and(|error| error.unavailable) || retry_delay(attempt).is_none() {
+                break opened;
+            }
+        };
+        if !gate() {
+            return;
+        }
+        let reply = match opened {
+            Ok(Some(track)) => Cmd::Opened(track),
+            Ok(None) => return,
+            Err(message) => {
+                urls.lock().unwrap().remove(&video_id);
+                Cmd::Failed { generation, message }
+            }
+        };
+        let _ = replies.send(reply);
+    });
+}
+
+struct FailedSeek {
+    video_id: String,
+    generation: u64,
+    ms: u64,
+    message: String,
+}
+
 fn decode_loop(
     commands: Receiver<Cmd>,
     replies: Sender<Cmd>,
@@ -561,8 +693,7 @@ fn decode_loop(
     let mut pending: Option<Chunk> = None;
     let mut resume: Option<u64> = None;
     let mut epoch = 0;
-    let mut recoveries = 0;
-    let mut recovered_from: Option<u64> = None;
+    let mut recovery = Recovery::new();
     loop {
         if let Some(chunk) = pending.take() {
             match pcm.try_send(chunk) {
@@ -570,6 +701,9 @@ fn decode_loop(
                 Err(TrySendError::Full(chunk)) => pending = Some(chunk),
                 Err(TrySendError::Disconnected(_)) => return,
             }
+        }
+        if let Some(playing) = &track {
+            shared.buffered.store(playing.state.buffered.load(Relaxed), Relaxed);
         }
         let decoding = track.as_ref().is_some_and(|t| !t.finished);
         let command = if pending.is_some() {
@@ -592,69 +726,42 @@ fn decode_loop(
             }
         };
         let current = |generation: u64| shared.generation.load(Relaxed) == generation;
+        let mut failed_seek = None;
         match command {
             Some(Cmd::Load {
                 video_id,
                 generation,
                 epoch: started,
-                resume_ms,
                 retry,
             }) if current(generation) => {
-                if resume_ms.is_none() {
-                    (recoveries, recovered_from) = (0, None);
-                }
-                (track, pending, resume, epoch) = (None, None, resume_ms, started);
-                let (replies, shared, yt, urls) = (replies.clone(), shared.clone(), yt.clone(), urls.clone());
-                std::thread::spawn(move || {
-                    let is_current = || shared.generation.load(Relaxed) == generation;
-                    let mut attempt = retry;
-                    let opened = loop {
-                        if shared.generation.load(Relaxed) != generation {
-                            return;
-                        }
-                        if let Some(delay) = retry_delay(attempt) {
-                            std::thread::sleep(delay);
-                            if shared.generation.load(Relaxed) != generation {
-                                return;
-                            }
-                        }
-                        let opened = Track::open_if(&yt, &urls, &video_id, generation, &shared, &is_current).or_else(|message| {
-                            if message.unavailable {
-                                return Err(message);
-                            }
-                            urls.lock().unwrap().remove(&video_id);
-                            if is_current() && yt.refresh_clients() {
-                                Track::open_if(&yt, &urls, &video_id, generation, &shared, &is_current)
-                            } else {
-                                Err(message)
-                            }
-                        });
-                        attempt += 1;
-                        if opened.is_ok() || opened.as_ref().is_err_and(|error| error.unavailable) || retry_delay(attempt).is_none() {
-                            break opened;
-                        }
-                    };
-                    if shared.generation.load(Relaxed) != generation {
-                        return;
-                    }
-                    let reply = match opened {
-                        Ok(Some(track)) => Cmd::Opened(track),
-                        Ok(None) => return,
-                        Err(message) => {
-                            urls.lock().unwrap().remove(&video_id);
-                            Cmd::Failed { generation, message }
-                        }
-                    };
-                    let _ = replies.send(reply);
-                });
+                recovery.reset();
+                (track, pending, resume, epoch) = (None, None, None, started);
+                spawn_open(video_id, generation, retry, &shared, &replies, &yt, &urls);
+            }
+            Some(Cmd::Reopen {
+                video_id,
+                generation,
+                retry,
+            }) if current(generation) => {
+                (track, pending) = (None, None);
+                spawn_open(video_id, generation, retry, &shared, &replies, &yt, &urls);
             }
             Some(Cmd::Opened(mut opened)) if current(opened.generation) => {
-                if let Some(ms) = resume.take() {
-                    opened.seek(ms);
+                shared.duration_ms.store(opened.state.duration_ms.load(Relaxed), Relaxed);
+                if let Some(ms) = resume.take()
+                    && let Err(message) = opened.seek(ms)
+                {
+                    failed_seek = Some(FailedSeek {
+                        video_id: opened.video_id.clone(),
+                        generation: opened.generation,
+                        ms,
+                        message,
+                    });
+                } else {
+                    track = Some(opened);
+                    shared.loading.store(false, Relaxed);
+                    wake();
                 }
-                track = Some(opened);
-                shared.loading.store(false, Relaxed);
-                wake();
             }
             Some(Cmd::Failed { generation, message }) if current(generation) => {
                 shared.failed.store(true, Relaxed);
@@ -665,11 +772,40 @@ fn decode_loop(
             Some(Cmd::Seek { ms, epoch: flushed }) => {
                 (pending, epoch) = (None, flushed);
                 match &mut track {
-                    Some(track) => track.seek(ms),
+                    Some(track) => {
+                        if let Err(message) = track.seek(ms) {
+                            failed_seek = Some(FailedSeek {
+                                video_id: track.video_id.clone(),
+                                generation: track.generation,
+                                ms,
+                                message,
+                            });
+                        }
+                    }
                     None => resume = Some(ms),
                 }
             }
             _ => {}
+        }
+        if let Some(failure) = failed_seek {
+            (track, pending) = (None, None);
+            if current(failure.generation) {
+                if recovery.begin(failure.ms) {
+                    resume = Some(failure.ms);
+                    shared.loading.store(true, Relaxed);
+                    let _ = replies.send(Cmd::Reopen {
+                        video_id: failure.video_id,
+                        generation: failure.generation,
+                        retry: 0,
+                    });
+                } else {
+                    shared.failed.store(true, Relaxed);
+                    *shared.error.lock().unwrap() = Some(format!("Could not jump to that position: {}", failure.message).into());
+                    shared.loading.store(false, Relaxed);
+                }
+                wake();
+            }
+            continue;
         }
         if pending.is_some() {
             continue;
@@ -679,9 +815,7 @@ fn decode_loop(
         };
         match playing.next_chunk(epoch) {
             Ok(Some(chunk)) => {
-                if recovered_from.is_some_and(|from| chunk.start_ms >= from + RECOVERED_AFTER_MS) {
-                    (recoveries, recovered_from) = (0, None);
-                }
+                recovery.played(chunk.start_ms);
                 pending = Some(chunk);
             }
             Ok(None) => {
@@ -698,16 +832,14 @@ fn decode_loop(
             Err(message) => {
                 if current(playing.generation) {
                     urls.lock().unwrap().remove(&playing.video_id);
-                    if recoveries < LOAD_RETRIES {
-                        recoveries += 1;
-                        let resume_ms = shared.position_ms.load(Relaxed);
-                        recovered_from = Some(resume_ms);
+                    let resume_ms = shared.position_ms.load(Relaxed);
+                    if recovery.begin(resume_ms) {
+                        epoch = bump_epoch(&shared.epoch, epoch);
+                        resume = Some(resume_ms);
                         shared.loading.store(true, Relaxed);
-                        let _ = replies.send(Cmd::Load {
+                        let _ = replies.send(Cmd::Reopen {
                             video_id: playing.video_id.clone(),
                             generation: playing.generation,
-                            epoch,
-                            resume_ms: Some(resume_ms),
                             retry: 1,
                         });
                     } else {
@@ -734,6 +866,35 @@ pub struct Speaker {
     device_polled: Instant,
 }
 
+pub struct Reopened {
+    stream: Option<rodio::OutputStream>,
+    device: Option<String>,
+    had_stream: bool,
+}
+
+fn device_changed(known: &Option<String>, current: &Option<String>, lost: bool) -> bool {
+    lost || known != current
+}
+
+fn poll_due(polled: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(polled) >= DEVICE_POLL
+}
+
+fn open_stream(lost: &Arc<AtomicBool>) -> Option<rodio::OutputStream> {
+    lost.store(false, Relaxed);
+    let lost = lost.clone();
+    let notice_loss = move |error| {
+        lost.fetch_or(matches!(error, rodio::cpal::StreamError::DeviceNotAvailable), Relaxed);
+    };
+    let stream = rodio::OutputStreamBuilder::from_default_device()
+        .and_then(|device| device.with_error_callback(notice_loss).open_stream_or_fallback())
+        .or_else(|_| rodio::OutputStreamBuilder::open_default_stream());
+    stream.ok().map(|mut stream| {
+        stream.log_on_drop(false);
+        stream
+    })
+}
+
 impl Speaker {
     pub fn new(player: &mut Player) -> Self {
         let mut speaker = Self {
@@ -742,44 +903,46 @@ impl Speaker {
             device_lost: Arc::default(),
             device_polled: Instant::now(),
         };
-        speaker.open(player);
+        speaker.stream = open_stream(&speaker.device_lost);
+        if let Some(stream) = &speaker.stream {
+            player.connect(stream.mixer());
+        }
+        speaker.device = default_device().filter(|_| speaker.stream.is_some());
         if speaker.stream.is_none() {
             player.fail(NO_OUTPUT);
         }
         speaker
     }
 
-    fn open(&mut self, player: &mut Player) {
-        self.device_lost.store(false, Relaxed);
-        let lost = self.device_lost.clone();
-        let notice_loss = move |error| {
-            lost.fetch_or(matches!(error, rodio::cpal::StreamError::DeviceNotAvailable), Relaxed);
-        };
-        let stream = rodio::OutputStreamBuilder::from_default_device()
-            .and_then(|device| device.with_error_callback(notice_loss).open_stream_or_fallback())
-            .or_else(|_| rodio::OutputStreamBuilder::open_default_stream());
-        self.stream = stream.ok().map(|mut stream| {
-            stream.log_on_drop(false);
-            player.connect(stream.mixer());
-            stream
-        });
-        self.device = default_device().filter(|_| self.stream.is_some());
-    }
-
-    pub fn follow_default_device(&mut self, player: &mut Player) {
-        if self.device_polled.elapsed() < DEVICE_POLL {
-            return;
+    pub fn poll_default_device(&mut self) -> Option<Reopened> {
+        if !poll_due(self.device_polled, Instant::now()) {
+            return None;
         }
         self.device_polled = Instant::now();
-        if default_device() == self.device && !self.device_lost.load(Relaxed) {
-            return;
+        let current = default_device();
+        if !device_changed(&self.device, &current, self.device_lost.load(Relaxed)) {
+            return None;
         }
+        let had_stream = self.stream.take().is_some();
+        let stream = open_stream(&self.device_lost);
+        let device = default_device().filter(|_| stream.is_some());
+        Some(Reopened {
+            stream,
+            device,
+            had_stream,
+        })
+    }
+
+    pub fn install(&mut self, reopened: Reopened, player: &mut Player) {
         let paused = player.paused();
         player.disconnect();
-        let played = self.stream.take().is_some();
-        self.open(player);
+        self.stream = reopened.stream;
+        self.device = reopened.device;
+        if let Some(stream) = &self.stream {
+            player.connect(stream.mixer());
+        }
         player.set_paused(paused);
-        if played && self.stream.is_none() {
+        if reopened.had_stream && self.stream.is_none() {
             player.fail(NO_OUTPUT);
         }
     }
@@ -885,13 +1048,15 @@ impl Player {
             video_id: video_id.to_owned(),
             generation,
             epoch,
-            resume_ms: None,
             retry: 0,
         });
         self.set_paused(false);
     }
 
     pub fn preload(&self, video_id: &str) {
+        if cached(&self.urls, video_id) {
+            return;
+        }
         let (yt, urls, video_id, shared) = (self.yt.clone(), self.urls.clone(), video_id.to_owned(), self.shared.clone());
         let generation = shared.generation.load(Relaxed);
         std::thread::spawn(move || resolve_if(&yt, &urls, &video_id, &|| shared.generation.load(Relaxed) == generation));
@@ -974,9 +1139,8 @@ pub fn selftest(query: &str) -> Result<String, String> {
     let song = yt.search(query)?.songs().into_iter().next().ok_or("search returned no songs")?;
     let searched = started.elapsed();
     let radio = yt.radio(&song.video_id)?;
-    let shared = Arc::new(Shared::default());
     let opening = Instant::now();
-    let mut track = Track::open(&yt, &Urls::default(), &song.video_id, 0, &shared)?;
+    let mut track = Track::open(&yt, &Urls::default(), &song.video_id, 0)?;
     let opened = opening.elapsed();
     let mut frames = 0u64;
     let mut peak = 0f32;
@@ -990,7 +1154,7 @@ pub fn selftest(query: &str) -> Result<String, String> {
     if peak <= 0.001 {
         return Err("decoded audio is silent".to_owned());
     }
-    let duration = shared.duration_ms.load(Relaxed);
+    let duration = track.state.duration_ms.load(Relaxed);
     let far = if duration > SELFTEST_FAR_SEEK_MS + 60_000 {
         SELFTEST_FAR_SEEK_MS
     } else {
@@ -998,7 +1162,7 @@ pub fn selftest(query: &str) -> Result<String, String> {
     };
     let seeking = Instant::now();
     for target in [60_000, 5_000, far, 5_000] {
-        track.seek(target);
+        track.seek(target)?;
         let landed = track.next_chunk(0)?.ok_or("seek ran past the end")?.start_ms;
         if landed.abs_diff(target) > 1000 {
             return Err(format!("seek to {target} ms landed at {landed} ms"));
@@ -1059,5 +1223,134 @@ mod tests {
         assert_eq!(second.by_ref().take(SILENCE_SAMPLES + 4).filter(|sample| *sample == 0.5).count(), 4);
         assert_eq!(shared.position_ms.load(Relaxed), 2000);
         assert!(queue(3000));
+    }
+
+    fn lone_chunk(epoch: u64, start_ms: u64) -> Chunk {
+        Chunk {
+            samples: vec![0.5; 4],
+            start_ms,
+            epoch,
+            rate: 48_000,
+            channels: 2,
+            end: false,
+        }
+    }
+
+    #[test]
+    fn recovery_drops_the_audio_already_queued() {
+        let shared = Arc::new(Shared::default());
+        let (pcm, chunks) = mpsc::sync_channel(QUEUED_CHUNKS);
+        let mut source = PcmSource::new(Arc::new(Mutex::new(chunks)), shared.clone(), Arc::new(|| {}));
+        for start in [1000, 1020, 1040] {
+            pcm.try_send(lone_chunk(0, start)).unwrap();
+        }
+        let epoch = bump_epoch(&shared.epoch, 0);
+        assert_eq!(epoch, 1);
+        pcm.try_send(lone_chunk(epoch, 900)).unwrap();
+        assert_eq!(source.by_ref().take(SILENCE_SAMPLES * 2).filter(|sample| *sample == 0.5).count(), 4);
+        assert_eq!(shared.position_ms.load(Relaxed), 900);
+    }
+
+    #[test]
+    fn a_recovery_never_overrides_a_newer_seek_or_load() {
+        let epoch = AtomicU64::new(7);
+        assert_eq!(bump_epoch(&epoch, 6), 7);
+        assert_eq!(epoch.load(Relaxed), 7);
+        assert_eq!(bump_epoch(&epoch, 7), 8);
+        assert_eq!(epoch.load(Relaxed), 8);
+    }
+
+    #[test]
+    fn recovery_attempts_are_bounded_and_reset_after_playing_on() {
+        let mut recovery = Recovery::new();
+        assert!((0..LOAD_RETRIES).all(|_| recovery.begin(10_000)));
+        assert!(!recovery.begin(10_000));
+        recovery.played(10_000 + RECOVERED_AFTER_MS - 1);
+        assert!(!recovery.begin(10_000));
+        recovery.played(10_000 + RECOVERED_AFTER_MS);
+        assert!(recovery.begin(20_000));
+    }
+
+    #[test]
+    fn a_stream_is_cancelled_by_its_own_flag_or_its_owner_not_by_other_tracks() {
+        let generation = Arc::new(AtomicU64::new(1));
+        let gate: Gate = {
+            let generation = generation.clone();
+            Arc::new(move || generation.load(Relaxed) == 1)
+        };
+        let (first, second) = (StreamState::new(gate.clone()), StreamState::new(gate));
+        assert!(first.live() && second.live());
+        first.cancelled.store(true, Relaxed);
+        assert!(!first.live() && second.live());
+        generation.store(2, Relaxed);
+        assert!(!second.live());
+    }
+
+    fn idle_fetch(bytes: &[u8], len: u64, state: Arc<StreamState>) -> Arc<Fetch> {
+        Arc::new(Fetch {
+            window: Mutex::new(Window {
+                start: 0,
+                bytes: bytes.iter().copied().collect(),
+                reader: 0,
+            }),
+            changed: Condvar::new(),
+            len,
+            failed: AtomicBool::new(false),
+            state,
+        })
+    }
+
+    #[test]
+    fn reading_stops_with_an_error_once_the_stream_is_cancelled() {
+        let state = StreamState::new(Arc::new(|| true));
+        let mut reader = Reader {
+            fetch: idle_fetch(b"abcd", 8, state.clone()),
+            at: 0,
+            seekable: Arc::default(),
+        };
+        let mut out = [0u8; 4];
+        assert_eq!(reader.read(&mut out).unwrap(), 4);
+        state.cancelled.store(true, Relaxed);
+        assert!(reader.read(&mut out).is_err());
+        assert_eq!(state.buffered.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_dropped_reader_cancels_only_its_own_stream() {
+        let (first, second) = (StreamState::new(Arc::new(|| true)), StreamState::new(Arc::new(|| true)));
+        let reader = Reader {
+            fetch: idle_fetch(b"", 8, first.clone()),
+            at: 0,
+            seekable: Arc::default(),
+        };
+        drop(reader);
+        assert!(!first.live() && second.live());
+    }
+
+    #[test]
+    fn the_device_is_reopened_only_when_it_changed_or_was_lost() {
+        let speakers = Some("Speakers".to_owned());
+        assert!(!device_changed(&speakers, &speakers.clone(), false));
+        assert!(device_changed(&speakers, &speakers.clone(), true));
+        assert!(device_changed(&speakers, &Some("Headphones".to_owned()), false));
+        assert!(device_changed(&speakers, &None, false));
+        let now = Instant::now();
+        assert!(!poll_due(now, now));
+        assert!(poll_due(now, now + DEVICE_POLL));
+    }
+
+    #[test]
+    fn a_cached_stream_is_not_preloaded_again() {
+        let urls = Urls::default();
+        assert!(!cached(&urls, "a"));
+        let stream = ytm::Stream {
+            url: String::new(),
+            len: 1,
+            duration_ms: 1,
+            opus: true,
+            fallback: None,
+        };
+        urls.lock().unwrap().insert("a".to_owned(), (Instant::now(), stream));
+        assert!(cached(&urls, "a"));
     }
 }
