@@ -4,3 +4,4 @@
 - Songs that appear twice in a queue play the one you clicked, and the next song is prepared after every queue change
 - Search answers in about 200 ms after you stop typing, Enter searches at once, and the previous results stay on screen, dimmed, while new ones load
 - Late answers from before a refresh, sign-out or account switch can no longer show up on the wrong page
+- Covers and the signed-out home page are remembered on disk, so the second start shows them at once

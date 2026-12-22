@@ -39,6 +39,7 @@ enum Step {
     Shot(PathBuf),
     Bench { name: String, seconds: f32, scrolling: bool },
     Rss,
+    Mark(String),
 }
 
 fn number(word: Option<&str>, line: &str) -> Result<f32, String> {
@@ -79,6 +80,7 @@ fn parse_line(line: &str) -> Result<Step, String> {
             scrolling: words.next() == Some("scroll"),
         },
         "rss" => Step::Rss,
+        "mark" if !rest.is_empty() => Step::Mark(rest.to_owned()),
         _ => return Err(format!("unknown step '{line}'")),
     })
 }
@@ -388,6 +390,7 @@ impl Capture {
                 let samples = self.samples.take().unwrap_or_default();
                 self.report(&bench_line(name, samples));
             }
+            Step::Mark(name) => self.report(&format!("mark {name}: {:.0} ms since start", crate::milliseconds_since_start())),
             Step::Rss => self.report(&format!("rss {} MB", resident_megabytes())),
         }
         Progress::Done
@@ -447,7 +450,8 @@ mod tests {
     #[test]
     fn script_lines_become_steps() {
         let steps =
-            parse_script("# intro\nsize 1360 860\n\nplay daft punk\nclick 10.5 20\nbench home 3 scroll\nshot /tmp/a.png\n").unwrap();
+            parse_script("# intro\nsize 1360 860\n\nplay daft punk\nclick 10.5 20\nbench home 3 scroll\nmark settled\nshot /tmp/a.png\n")
+                .unwrap();
 
         assert_eq!(
             steps,
@@ -460,6 +464,7 @@ mod tests {
                     seconds: 3.0,
                     scrolling: true
                 },
+                Step::Mark("settled".to_owned()),
                 Step::Shot(PathBuf::from("/tmp/a.png")),
             ])
         );

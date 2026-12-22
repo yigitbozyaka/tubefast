@@ -1,3 +1,4 @@
+use crate::cache::Store;
 use crate::ytm;
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureId, TextureOptions};
 use std::cell::RefCell;
@@ -55,8 +56,8 @@ pub struct Art {
 }
 
 impl Art {
-    pub fn new(wake: impl Fn() + Send + Sync + 'static, agent: ureq::Agent) -> Self {
-        Self::start(Some((Arc::new(wake), agent)))
+    pub fn new(wake: impl Fn() + Send + Sync + 'static, agent: ureq::Agent, disk: Option<Arc<Store>>) -> Self {
+        Self::start(Some((Arc::new(wake), agent, disk)))
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -64,14 +65,18 @@ impl Art {
         Self::start(None)
     }
 
-    fn start(workers: Option<(Wake, ureq::Agent)>) -> Self {
+    fn start(workers: Option<(Wake, ureq::Agent, Option<Arc<Store>>)>) -> Self {
         let jobs = Jobs::default();
         let closed = Arc::new(AtomicBool::new(false));
         let (sender, loaded) = mpsc::channel();
-        if let Some((wake, agent)) = workers {
+        if let Some((wake, agent, disk)) = workers {
+            if let Some(disk) = &disk {
+                disk.prune_later();
+            }
             for _ in 0..WORKERS {
                 let (wake, agent, jobs, sender, closed) = (wake.clone(), agent.clone(), jobs.clone(), sender.clone(), closed.clone());
-                std::thread::spawn(move || work(wake, agent, jobs, sender, closed));
+                let disk = disk.clone();
+                std::thread::spawn(move || work(wake, agent, disk, jobs, sender, closed));
             }
         }
         Self {
@@ -209,7 +214,7 @@ impl Drop for Art {
     }
 }
 
-fn work(wake: Wake, agent: ureq::Agent, jobs: Jobs, sender: Sender<Loaded>, closed: Arc<AtomicBool>) {
+fn work(wake: Wake, agent: ureq::Agent, disk: Option<Arc<Store>>, jobs: Jobs, sender: Sender<Loaded>, closed: Arc<AtomicBool>) {
     loop {
         let key = {
             let mut queue = jobs.0.lock().unwrap();
@@ -223,7 +228,7 @@ fn work(wake: Wake, agent: ureq::Agent, jobs: Jobs, sender: Sender<Loaded>, clos
                 }
             }
         };
-        let result = load(&agent, &key.0, key.1);
+        let result = load(disk.as_ref(), &|url| download(&agent, url), &key.0, key.1);
         if sender.send((key, result)).is_err() {
             return;
         }
@@ -231,7 +236,7 @@ fn work(wake: Wake, agent: ureq::Agent, jobs: Jobs, sender: Sender<Loaded>, clos
     }
 }
 
-fn fetch(agent: &ureq::Agent, url: &str) -> Option<image::DynamicImage> {
+fn download(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     agent
         .get(url)
@@ -241,12 +246,42 @@ fn fetch(agent: &ureq::Agent, url: &str) -> Option<image::DynamicImage> {
         .take(MAX_DOWNLOAD_BYTES)
         .read_to_end(&mut bytes)
         .ok()?;
-    image::load_from_memory(&bytes).ok()
+    Some(bytes)
 }
 
-fn load(agent: &ureq::Agent, url: &str, px: u32) -> Option<(ColorImage, Color32)> {
-    let sharp = ytm::sharper(url, px).and_then(|sharp| fetch(agent, &sharp));
-    let decoded = sharp.or_else(|| fetch(agent, url))?;
+fn from_disk(disk: &Store, url: &str) -> Option<image::DynamicImage> {
+    let bytes = disk.read_art(url)?;
+    let decoded = image::load_from_memory(&bytes).ok();
+    if decoded.is_none() {
+        disk.forget_art(url);
+    }
+    decoded
+}
+
+fn from_network(
+    disk: Option<&Arc<Store>>,
+    epoch: u64,
+    download: &dyn Fn(&str) -> Option<Vec<u8>>,
+    url: &str,
+) -> Option<image::DynamicImage> {
+    let bytes = download(url)?;
+    let decoded = image::load_from_memory(&bytes).ok()?;
+    if let Some(disk) = disk {
+        disk.write_art(epoch, url, &bytes);
+    }
+    Some(decoded)
+}
+
+fn load(disk: Option<&Arc<Store>>, download: &dyn Fn(&str) -> Option<Vec<u8>>, url: &str, px: u32) -> Option<(ColorImage, Color32)> {
+    let sharp = ytm::sharper(url, px);
+    let candidates: Vec<&str> = sharp.as_deref().into_iter().chain([url]).collect();
+    let epoch = disk.map_or(0, |disk| disk.epoch());
+    let stored = disk.and_then(|disk| candidates.iter().find_map(|candidate| from_disk(disk, candidate)));
+    let decoded = stored.or_else(|| {
+        candidates
+            .iter()
+            .find_map(|candidate| from_network(disk, epoch, download, candidate))
+    })?;
     let side = decoded.width().min(decoded.height());
     let square = decoded.crop_imm((decoded.width() - side) / 2, (decoded.height() - side) / 2, side, side);
     let fitted = if side > px { square.thumbnail_exact(px, px) } else { square };
@@ -299,5 +334,58 @@ mod tests {
 
         assert_eq!(cache.slots.len(), MAX_FAILED);
         assert!(!cache.slots.contains_key(&("expired".to_owned(), 64)));
+    }
+
+    fn png() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([200, 40, 40, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    fn disk(name: &str) -> Arc<Store> {
+        let folder = std::env::temp_dir().join(format!("tubefast-art-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        Store::in_folder_for_tests(&folder)
+    }
+
+    #[test]
+    fn second_start_makes_no_requests_for_cached_art() {
+        let disk = disk("warm");
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let download = |_: &str| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(png())
+        };
+
+        assert!(load(Some(&disk), &download, "https://example.com/a.png", 64).is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(load(Some(&disk), &download, "https://example.com/a.png", 64).is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn corrupt_disk_entry_is_deleted_and_fetched_once() {
+        let disk = disk("corrupt");
+        disk.write_art(disk.epoch(), "https://example.com/b.png", b"not an image");
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let download = |_: &str| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(png())
+        };
+
+        assert!(load(Some(&disk), &download, "https://example.com/b.png", 64).is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let healed = disk.read_art("https://example.com/b.png").unwrap();
+        assert!(image::load_from_memory(&healed).is_ok());
+    }
+
+    #[test]
+    fn undecodable_download_is_not_stored() {
+        let disk = disk("junk");
+
+        assert!(load(Some(&disk), &|_| Some(b"junk".to_vec()), "https://example.com/c.png", 64).is_none());
+        assert!(disk.read_art("https://example.com/c.png").is_none());
     }
 }

@@ -1,5 +1,6 @@
 use crate::art::Art;
 use crate::auth;
+use crate::cache::Store;
 use crate::discord::{Discord, Headline};
 use crate::hotkeys::{self, Combo, Command, Hotkeys};
 use crate::library::{
@@ -15,7 +16,9 @@ use crate::tray::{self, Closing, Tray};
 use crate::ui;
 use crate::update::{self, LATEST_RELEASE, Plan};
 use crate::wake;
-use crate::ytm::{Account, Client, Item, LibraryParts, LibrarySource, Lyrics, Page, QUICK_PICKS, Section, Target, VIDEO_FRAME_HOST};
+use crate::ytm::{
+    Account, Client, FIRST_PUBLIC_ORDER, Item, LibraryParts, LibrarySource, Lyrics, Page, QUICK_PICKS, Section, Target, VIDEO_FRAME_HOST,
+};
 use crate::{APP_NAME, VERSION};
 use eframe::egui::{self, Key, Modifiers, PointerButton};
 use serde::{Deserialize, Serialize};
@@ -360,6 +363,7 @@ pub enum Action {
 enum Event {
     Page(Route, Ticket, Result<Box<Page>, String>),
     Part(Ticket, usize, Vec<Section>),
+    CachedHome(Ticket, Vec<Section>),
     FullSection(Route, Ticket, usize, Target, Vec<Item>),
     KeptFailed(String),
     SignedIn(Result<(Account, String), String>),
@@ -390,6 +394,8 @@ pub struct App {
     sender: Sender<Event>,
     autoplay: Option<String>,
     home_parts: Vec<(usize, Vec<Section>)>,
+    home_cached: Option<Vec<Section>>,
+    disk: Option<Arc<Store>>,
     ledger: Ledger<Route>,
     searches: SearchGate<Route>,
     pub stale_results: Option<Route>,
@@ -515,16 +521,19 @@ impl App {
             let _ = signals.send(Signal::Pressed(Box::new(action)));
         });
         let discord = saved.discord.then(|| link_discord(&sender));
+        let disk = Store::open();
         let mut app = Self {
             #[cfg(feature = "capture")]
             capture: capture::Capture::from_environment(),
-            art: Art::new(wake::wake, yt.agent.clone()),
+            art: Art::new(wake::wake, yt.agent.clone(), disk.clone()),
             ctx,
             yt,
             events,
             sender,
             autoplay: query.clone().filter(|_| autoplay),
             home_parts: Vec::new(),
+            home_cached: None,
+            disk,
             ledger: Ledger::new(),
             searches: SearchGate::new(),
             stale_results: None,
@@ -828,6 +837,9 @@ impl App {
     }
 
     fn leave_session(&mut self) {
+        if let Some(disk) = &self.disk {
+            disk.clear_later();
+        }
         self.yt.set_session(None);
         self.yt.act_as("");
         self.accounts.clear();
@@ -836,7 +848,11 @@ impl App {
     }
 
     fn home_page(&self, partial: bool) -> Page {
-        let mut sections: Vec<Section> = self.home_parts.iter().flat_map(|(_, sections)| sections.iter().cloned()).collect();
+        let sections = self.home_parts.iter().flat_map(|(_, sections)| sections.iter().cloned()).collect();
+        Self::home_page_of(sections, partial)
+    }
+
+    fn home_page_of(mut sections: Vec<Section>, partial: bool) -> Page {
         if let Some(at) = sections.iter().position(|section| section.title == QUICK_PICKS) {
             sections[..=at].rotate_right(1);
         }
@@ -959,8 +975,12 @@ impl App {
         self.pages.insert(route.clone(), Load::Loading);
         if *route == Route::Home {
             self.home_parts.clear();
+            self.home_cached = None;
         }
         self.ledger.begin(route.clone());
+        if *route == Route::Home {
+            self.read_cached_home();
+        }
         if matches!(route, Route::Search(_)) {
             let (start, displaced) = self.searches.admit(route.clone());
             if let Some(displaced) = displaced {
@@ -972,6 +992,29 @@ impl App {
             }
         }
         self.start_load(route);
+    }
+
+    fn read_cached_home(&self) {
+        let (Some(disk), Some(ticket)) = (self.disk.clone(), self.ledger.current(&Route::Home)) else {
+            return;
+        };
+        if self.yt.signed_in() {
+            return;
+        }
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            if let Some(sections) = disk.read_home() {
+                let _ = sender.send(Event::CachedHome(ticket, sections));
+                wake::wake();
+            }
+        });
+    }
+
+    fn write_public_home(&self) {
+        let Some(disk) = self.disk.clone() else { return };
+        let sections = public_sections(&self.home_parts);
+        let epoch = disk.epoch();
+        std::thread::spawn(move || disk.write_home(epoch, sections));
     }
 
     fn start_load(&mut self, route: &Route) {
@@ -1092,9 +1135,22 @@ impl App {
                 Event::Part(ticket, order, sections) if self.ledger.is_current(&Route::Home, ticket) => {
                     self.home_parts.push((order, sections));
                     self.home_parts.sort_by_key(|(order, _)| *order);
-                    self.pages.insert(Route::Home, Load::Ready(Box::new(self.home_page(true))));
+                    if self.home_cached.is_none() {
+                        self.pages.insert(Route::Home, Load::Ready(Box::new(self.home_page(true))));
+                    }
                 }
                 Event::Part(..) => {}
+                Event::CachedHome(ticket, sections)
+                    if self.ledger.is_current(&Route::Home, ticket)
+                        && !self.yt.signed_in()
+                        && self.home_parts.is_empty()
+                        && matches!(self.pages.get(&Route::Home), Some(Load::Loading)) =>
+                {
+                    self.pages
+                        .insert(Route::Home, Load::Ready(Box::new(Self::home_page_of(sections.clone(), true))));
+                    self.home_cached = Some(sections);
+                }
+                Event::CachedHome(..) => {}
                 Event::FullSection(route, ticket, at, target, items) => {
                     if self.ledger.is_current(&route, ticket)
                         && let Some(Load::Ready(page)) = self.pages.get_mut(&route)
@@ -1265,7 +1321,14 @@ impl App {
         let current = route == *self.route();
         match (&route, result) {
             (Route::Home, result) => {
-                let page = self.home_page(false);
+                let cached = self.home_cached.take().filter(|_| result.is_err() && self.home_parts.is_empty());
+                let page = match cached {
+                    Some(sections) => Self::home_page_of(sections, false),
+                    None => self.home_page(false),
+                };
+                if result.is_ok() && !self.yt.signed_in() {
+                    self.write_public_home();
+                }
                 let load = match result {
                     Err(message) if page.sections.is_empty() => Load::Failed(message),
                     _ => Load::Ready(Box::new(page)),
@@ -1876,7 +1939,7 @@ impl App {
         self.ctx = cc.egui_ctx.clone();
         self.zoom_immediate = true;
         wake::point_at_window(self.ctx.clone());
-        self.art = Art::new(wake::wake, self.yt.agent.clone());
+        self.art = Art::new(wake::wake, self.yt.agent.clone(), self.disk.clone());
         self.title_bar = ui::TitleBar::new(cc);
         self.window = tray::window_of(cc);
         self.geometry = cc.storage.and_then(|storage| storage.get_string(WINDOW_KEY));
@@ -2139,6 +2202,14 @@ fn release_notes(text: &str) -> Vec<String> {
         .collect()
 }
 
+fn public_sections(parts: &[(usize, Vec<Section>)]) -> Vec<Section> {
+    parts
+        .iter()
+        .filter(|(order, _)| *order >= FIRST_PUBLIC_ORDER)
+        .flat_map(|(_, sections)| sections.iter().cloned())
+        .collect()
+}
+
 fn settle_section(page: &mut Page, at: usize, target: &Target, items: Vec<Item>) {
     if let Some(section) = page.sections.get_mut(at).filter(|section| section.all.as_ref() == Some(target)) {
         section.all = None;
@@ -2153,6 +2224,27 @@ fn settle_section(page: &mut Page, at: usize, target: &Target, items: Vec<Item>)
 mod tests {
     use super::*;
     use crate::ytm::Layout;
+
+    #[test]
+    fn only_public_home_sections_are_kept_for_the_disk() {
+        let section = |title: &str| Section {
+            title: title.into(),
+            layout: Layout::Compact,
+            items: Vec::new(),
+            all: None,
+            brief: None,
+        };
+        let parts = vec![
+            (0, vec![section("More like Seed")]),
+            (2, vec![section("More like Other")]),
+            (FIRST_PUBLIC_ORDER, vec![section("Explore")]),
+            (FIRST_PUBLIC_ORDER + 100, vec![section("Quick picks")]),
+        ];
+
+        let titles: Vec<String> = public_sections(&parts).into_iter().map(|section| section.title).collect();
+
+        assert_eq!(titles, ["Explore", "Quick picks"]);
+    }
 
     #[test]
     fn full_list_replaces_only_its_own_section_and_failure_keeps_items() {

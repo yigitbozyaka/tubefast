@@ -44,6 +44,7 @@ const AAC_ITAG: u64 = 140;
 const OPUS_ITAG: u64 = 251;
 const RELATED_ITEMS: usize = 18;
 const EXPLORE_ORDER: usize = 100;
+pub const FIRST_PUBLIC_ORDER: usize = EXPLORE_ORDER;
 const HOME_ORDER: usize = 200;
 const PERSONAL_PAGES: usize = 3;
 const LIKED_SONGS: &str = "VLLM";
@@ -114,7 +115,7 @@ impl Item {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Layout {
     Cards,
     Compact,
@@ -122,13 +123,13 @@ pub enum Layout {
     Top,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Target {
     pub browse_id: String,
     pub params: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Section {
     pub title: String,
     pub layout: Layout,
