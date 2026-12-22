@@ -66,6 +66,7 @@ const NOTES_WIDTH: f32 = 268.0;
 const TOPBAR_HEIGHT: f32 = 68.0;
 const AMBIENT_HEIGHT: f32 = 380.0;
 const HERO_ART: f32 = 216.0;
+const HERO_TOP: f32 = 24.0;
 const BAR_ART: f32 = 52.0;
 const ROW_HEIGHT: f32 = 56.0;
 const ROW_RADIUS: f32 = 8.0;
@@ -82,16 +83,17 @@ const QUEUE_ROW: f32 = 52.0;
 const QUEUE_ART: f32 = 76.0;
 const STICKY_HEIGHT: f32 = 60.0;
 const STAGE_ART: f32 = 512.0;
-const STAGE_LUMINANCE: f32 = 0.14;
-const WASH_LUMINANCE: f32 = 0.05;
+const STAGE_LUMINANCE: f32 = 0.045;
+const WASH_LUMINANCE: f32 = 0.055;
+const AMBIENT_LUMINANCE: f32 = 0.05;
+const SIDE_LUMINANCE: f32 = 0.025;
 const TOPBAR_FADE: f32 = 26.0;
 const PRESS_SCALE: f32 = 0.96;
 const PRESS_IN: f32 = 0.07;
 const PRESS_OUT: f32 = 0.12;
 const LYRIC_SIZE: f32 = 22.0;
 const LYRIC_DIM: f32 = 0.5;
-const STAGE_BLUR: u8 = 120;
-const STAGE_BLUR_COLOURLESS: u8 = 60;
+const LYRIC_FADE: f32 = 64.0;
 const PAGE_FADE: f64 = 0.12;
 const SETTINGS_WIDTH: f32 = 640.0;
 const SETTING_ROW: f32 = 48.0;
@@ -172,7 +174,7 @@ fn mapped(path: &std::path::Path) -> Option<&'static [u8]> {
 }
 
 /// Fonts each system ships for the scripts the fonts above lack, in fallback order. Every Noto font follows them, the sans ones first.
-const FALLBACK_FONTS: [&str; 43] = [
+const FALLBACK_FONTS: [&str; 45] = [
     // Linux
     "NotoSansCJK-Regular.ttc",
     "NotoSansCJK-VF.ttc",
@@ -204,6 +206,7 @@ const FALLBACK_FONTS: [&str; 43] = [
     "KefaIII.ttf",
     "Kailasa.ttc",
     "Arial Unicode.ttf",
+    "STIXTwoMath.otf",
     // Windows
     "msjh.ttc",
     "YuGothR.ttc",
@@ -219,6 +222,7 @@ const FALLBACK_FONTS: [&str; 43] = [
     "phagspa.ttf",
     "seguihis.ttf",
     "simsunb.ttf",
+    "seguisym.ttf",
 ];
 
 fn fallback_fonts() -> Vec<(String, &'static [u8])> {
@@ -1765,6 +1769,7 @@ fn top_result(ui: &mut Ui, cx: &mut Cx, items: &[Item], id: Id) {
 }
 
 fn hero(ui: &mut Ui, cx: &mut Cx, item: &Item, symbol: Option<&str>, playable: bool, saved: Option<(bool, bool)>) -> bool {
+    ui.add_space(HERO_TOP);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HERO_ART), Sense::hover());
     let art = Rect::from_min_size(rect.min, Vec2::splat(HERO_ART));
     match symbol {
@@ -1845,12 +1850,18 @@ fn hero(ui: &mut Ui, cx: &mut Cx, item: &Item, symbol: Option<&str>, playable: b
             bottom = line.top() - 5.0;
         }
     }
-    let size = match item.title.chars().count() {
+    let room = bottom - rect.top();
+    let start = match item.title.chars().count() {
         0..=16 => 68.0,
         17..=34 => 50.0,
         _ => 38.0,
     };
-    let title = fit(ui, &item.title, display(size), TEXT, width, 2);
+    let mut size = start;
+    let mut title = fit(ui, &item.title, display(size), TEXT, width, 2);
+    while title.size().y > room && size > 30.0 {
+        size -= 4.0;
+        title = fit(ui, &item.title, display(size), TEXT, width, 2);
+    }
     ui.painter().galley(pos2(left, bottom - title.size().y), title, TEXT);
     play_clicked
 }
@@ -1928,7 +1939,7 @@ fn local(ui: &mut Ui, cx: &mut Cx, title: &str, symbol: &str, items: &[Item], em
         subtitle: count,
         ..Item::default()
     };
-    let play_row_end = pos2(ui.max_rect().right(), ui.cursor().top() + HERO_ART - 21.0);
+    let play_row_end = pos2(ui.max_rect().right(), ui.cursor().top() + HERO_TOP + HERO_ART - 21.0);
     if hero(ui, cx, &header, Some(symbol), !items.is_empty(), None) {
         cx.out.push(Action::Play(items.to_vec(), 0));
     }
@@ -2027,15 +2038,21 @@ fn page(ui: &mut Ui, cx: &mut Cx, load: Option<&Load>, pinned: &[Item], sidebar:
     }
 }
 
-fn mood_target(tint: Option<Color32>, floor: Color32, brightness: f32) -> Color32 {
+fn mood_target(tint: Option<Color32>, floor: Color32, luminance: f32) -> Color32 {
     let target = tint.map_or(floor, |tint| {
         let mut color = Hsva::from(tint);
         if color.v < 0.2 || color.s < 0.08 {
             return floor.lerp_to_gamma(tint, 0.6);
         }
-        color.s = (color.s * 1.8).min(0.85);
-        color.v = brightness;
-        floor.lerp_to_gamma(Color32::from(color), 0.8)
+        color.s = color.s.clamp(0.55, 0.8);
+        color.v = 1.0;
+        let linear = egui::Rgba::from(Color32::from(color));
+        let scale = luminance.min(WASH_LUMINANCE) / luminance_of(linear);
+        Color32::from(egui::Rgba::from_rgb(
+            (linear.r() * scale).min(1.0),
+            (linear.g() * scale).min(1.0),
+            (linear.b() * scale).min(1.0),
+        ))
     });
     dimmed(target, WASH_LUMINANCE)
 }
@@ -2046,9 +2063,12 @@ fn mood(ui: &Ui, name: &str, tint: Option<Color32>, floor: Color32, brightness: 
     Color32::from_rgb(channel(0, target.r()), channel(1, target.g()), channel(2, target.b()))
 }
 
-fn luminance(color: Color32) -> f32 {
-    let linear = egui::Rgba::from(color);
+fn luminance_of(linear: egui::Rgba) -> f32 {
     0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b()
+}
+
+fn luminance(color: Color32) -> f32 {
+    luminance_of(egui::Rgba::from(color))
 }
 
 fn dimmed(color: Color32, limit: f32) -> Color32 {
@@ -2227,7 +2247,7 @@ fn content(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
     let playing = app.now_playing().map(|item| (app.saved.covers.of(item), BAR_ART));
     let picture = |source: Option<(&str, f32)>| source.and_then(|(thumb, size)| app.art.get(ui.ctx(), thumb, size));
     let tint = picture(header).or_else(|| picture(playing)).map(|picture| picture.tint);
-    let glow = mood(ui, "ambient", tint, BASE, 0.2);
+    let glow = mood(ui, "ambient", tint, BASE, AMBIENT_LUMINANCE);
     let haze = Rect::from_min_size(area.min, vec2(area.width(), AMBIENT_HEIGHT.min(area.height())));
     wash(ui.painter(), haze, glow, BASE);
     topbar(app, ui, out);
@@ -2335,7 +2355,7 @@ fn content(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
     );
     wash(ui.painter(), fade, backdrop, Color32::TRANSPARENT);
 
-    let past_hero = scrolled.state.offset.y > HERO_ART - 36.0;
+    let past_hero = scrolled.state.offset.y > HERO_TOP + HERO_ART - 36.0;
     let stuck = ui
         .ctx()
         .animate_bool_with_time(Id::new("sticky"), headline.is_some() && past_hero, 0.16);
@@ -4987,7 +5007,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
                 .corner_radius(10)
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
-                    ui.set_width((card_width - 28.0).max(80.0));
+                    ui.set_width((card_width - 30.0).max(80.0));
                     if filtering {
                         paragraph(ui, "No matching items in sidebar.", sans(12.5), MUTED, 2);
                     } else if app.saved.sidebar.mode == SidebarMode::Pinned {
@@ -5578,7 +5598,7 @@ fn queue_panel(app: &App, ui: &mut Ui, resizable: bool, out: &mut Vec<Action>) {
             out.push(Action::QueueWidth(QUEUE_WIDTH_DEFAULT));
         }
     }
-    queue_contents(app, ui, out);
+    queue_contents(app, ui, if resizable { PANEL } else { BASE }, out);
     let collapse_slot = panel_toggle_slot(area.top(), ui.ctx().content_rect().right());
     if panel_toggle(
         ui,
@@ -5593,15 +5613,21 @@ fn queue_panel(app: &App, ui: &mut Ui, resizable: bool, out: &mut Vec<Action>) {
     }
 }
 
-fn queue_contents(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
+fn queue_contents(app: &App, ui: &mut Ui, floor: Color32, out: &mut Vec<Action>) {
     let area = ui.max_rect();
     let cover = app.now_playing().map(|item| app.saved.covers.of(item));
     let tint = cover
         .and_then(|cover| app.art.get(ui.ctx(), cover, BAR_ART))
         .map(|picture| picture.tint);
-    let glow = mood(ui, "queue-glow", tint, PANEL, 0.17);
+    let glow = mood(
+        ui,
+        "queue-glow",
+        tint,
+        floor,
+        if floor == BASE { AMBIENT_LUMINANCE } else { SIDE_LUMINANCE },
+    );
     let haze = Rect::from_min_size(area.min, vec2(area.width(), AMBIENT_HEIGHT.min(area.height())));
-    wash(ui.painter(), haze, glow, PANEL);
+    wash(ui.painter(), haze, glow, floor);
     ui.painter().vline(area.left() + 0.5, area.y_range(), Stroke::new(1.0, veil(0.06)));
     let Some(item) = app.now_playing() else {
         Frame::new().inner_margin(Margin::same(20)).show(ui, |ui| {
@@ -5715,7 +5741,9 @@ fn lyrics_view(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
     let width = ui.available_width();
     let track_key = Id::new(app.lyrics.as_ref().map(|(track, _)| track.as_str()));
     let manual_id = Id::new("lyrics-manual");
-    let view = ui.clip_rect();
+    let view = ui
+        .data(|data| data.get_temp::<Rect>(Id::new("lyrics-body")))
+        .unwrap_or_else(|| ui.clip_rect());
     let scrolling = ui.rect_contains_pointer(view) && ui.input(|input| input.raw_scroll_delta.y != 0.0);
     let on_scrollbar = ui.input(|input| {
         input.pointer.primary_down()
@@ -5803,7 +5831,8 @@ fn lyrics_view(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
         measured.push(rect.height());
         let current = sung == Some(index);
         if current && moved && !manual {
-            ui.scroll_to_rect(rect, Some(Align::Center));
+            let lower = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.max.y + view.height() * 0.24));
+            ui.scroll_to_rect(lower, Some(Align::Center));
         }
         let Some((galley, reading, meaning, _)) = parts else { continue };
         let line_height = galley.size().y;
@@ -5812,7 +5841,8 @@ fn lyrics_view(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
             .ctx()
             .animate_bool_with_time(response.id.with("lit"), current || !lyrics.synced, 0.25);
         let hover = hover_of(ui, &response);
-        let ink = TEXT.gamma_multiply(LYRIC_DIM + (1.0 - LYRIC_DIM) * lit.max(0.5 * hover));
+        let edge = ((rect.center().y - view.top()) / LYRIC_FADE).min((view.bottom() - rect.center().y) / LYRIC_FADE);
+        let ink = TEXT.gamma_multiply((LYRIC_DIM + (1.0 - LYRIC_DIM) * lit.max(0.5 * hover)) * edge.clamp(0.0, 1.0));
         ui.painter().galley_with_override_text_color(rect.min + vec2(0.0, 7.0), galley, ink);
         if let Some(reading) = reading {
             let tone = ink.gamma_multiply(0.7);
@@ -5837,9 +5867,8 @@ fn lyrics_view(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
         ui.data_mut(|data| data.insert_temp(heights_key, measured));
     }
     if manual && lyrics.synced && sung.is_some() {
-        let view = ui.clip_rect();
         let size = vec2(156.0, 36.0);
-        let pill = Rect::from_center_size(pos2(view.center().x, view.bottom() - 28.0), size);
+        let pill = Rect::from_center_size(pos2(view.center().x, view.bottom() - 16.0 - size.y / 2.0), size);
         let response = ui.interact(pill, Id::new("lyrics-resume"), Sense::click());
         let hover = hover_of(ui, &response);
         let painter = ui.painter();
@@ -6058,21 +6087,10 @@ fn now_playing(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Color32 {
     let stage = Rect::from_min_max(area.min, pos2(area.right() - column - 24.0, area.bottom()));
     let side = (stage.width() - 96.0).min(stage.height() - 230.0).clamp(120.0, STAGE_ART);
     let tint = |size: f32| app.art.get(ui.ctx(), cover, size).map(|picture| picture.tint);
-    let glow = mood(ui, "stage", tint(side).or_else(|| tint(BAR_ART)), PANEL, 0.46);
-    let mut glow = dimmed(glow, STAGE_LUMINANCE);
-    match app.art.get(ui.ctx(), cover, 1.0) {
-        Some(blur) => {
-            let fill = Rect::from_center_size(area.center(), Vec2::splat(area.width().max(area.height())));
-            let colourless = blur.tint == crate::art::NEUTRAL_TINT;
-            let level = if colourless { STAGE_BLUR_COLOURLESS } else { STAGE_BLUR };
-            let dark = Color32::from_gray(level);
-            egui::Image::from_texture((blur.id, fill.size())).tint(dark).paint_at(ui, fill);
-            wash(ui.painter(), area, shade(if colourless { 0.35 } else { 0.12 }), PANEL);
-            let scale = |channel: u8| (channel as u16 * level as u16 / 255) as u8;
-            glow = Color32::from_rgb(scale(blur.tint.r()), scale(blur.tint.g()), scale(blur.tint.b()));
-        }
-        None => wash(ui.painter(), area, glow, PANEL),
-    }
+    let stage_tint = tint(side).or_else(|| tint(BAR_ART));
+    let glow = mood(ui, "stage", stage_tint, PANEL, STAGE_LUMINANCE);
+    let halo = mood(ui, "stage-halo", stage_tint, PANEL, WASH_LUMINANCE);
+    wash(ui.painter(), area, glow, PANEL);
 
     let close = Rect::from_center_size(area.min + vec2(44.0, 42.0), Vec2::splat(38.0));
     if icon_button(ui, close, Id::new("stage-close"), icon::CARET_DOWN, glyph(19.0), MUTED, "Collapse").clicked() {
@@ -6106,6 +6124,13 @@ fn now_playing(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Color32 {
         spread: 0,
         color: shade(0.45),
     };
+    let aura = Shadow {
+        offset: [0, 0],
+        blur: 255,
+        spread: 60,
+        color: halo,
+    };
+    ui.painter().add(aura.as_shape(art, 18.0));
     ui.painter().add(shadow.as_shape(art, 18.0));
     artwork(ui, &app.art, cover, art, 18.0);
     let below = art.bottom() + 30.0;
@@ -6137,6 +6162,7 @@ fn now_playing(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Color32 {
         top: 6,
         bottom: 14,
     };
+    ui.data_mut(|data| data.insert_temp(Id::new("lyrics-body"), body));
     let mut list = ui.new_child(UiBuilder::new().id_salt("stage-card").max_rect(body));
     egui::ScrollArea::vertical()
         .id_salt(lyrics)
@@ -6163,7 +6189,7 @@ fn player_bar(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Scrub {
     let tint = cover
         .and_then(|cover| app.art.get(ui.ctx(), cover, BAR_ART))
         .map(|picture| picture.tint);
-    wash(ui.painter(), bar, mood(ui, "bar-glow", tint, PANEL, 0.16), PANEL);
+    wash(ui.painter(), bar, mood(ui, "bar-glow", tint, PANEL, SIDE_LUMINANCE), PANEL);
     let backdrop = ui.interact(bar, Id::new("bar-backdrop"), Sense::click());
     if backdrop.clicked() && item.is_some() {
         out.push(Action::Expand(!app.expanded));
@@ -6740,7 +6766,7 @@ mod tests {
             Some(rgb(0x141518)),
         ];
         for tint in tints {
-            for (floor, brightness) in [(BASE, 0.2), (PANEL, 0.17), (PANEL, 0.46), (PANEL, 0.16)] {
+            for (floor, brightness) in [(BASE, AMBIENT_LUMINANCE), (PANEL, SIDE_LUMINANCE), (PANEL, WASH_LUMINANCE)] {
                 let paper = mood_target(tint, floor, brightness);
                 assert!(contrast(TEXT, paper) >= 7.0, "{tint:?} text");
                 assert!(contrast(over(MUTED, paper), paper) >= 4.5, "{tint:?} muted");

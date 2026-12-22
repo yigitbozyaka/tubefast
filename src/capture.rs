@@ -30,6 +30,7 @@ enum Step {
     Go(Route),
     Click(Pos2),
     Hover(Pos2),
+    Press(Pos2),
     Scroll(Pos2, f32),
     Key(String),
     Type(String),
@@ -68,6 +69,7 @@ fn parse_line(line: &str) -> Result<Step, String> {
         "settings" => Step::Go(Route::Settings),
         "click" => Step::Click(point(&mut words)?),
         "hover" => Step::Hover(point(&mut words)?),
+        "press" => Step::Press(point(&mut words)?),
         "scroll" => Step::Scroll(point(&mut words)?, number(words.next(), line)?),
         "key" => Step::Key(rest.to_owned()),
         "type" => Step::Type(rest.to_owned()),
@@ -313,6 +315,20 @@ impl Capture {
                 }
                 _ => {
                     self.events.push(self.button(*at, false));
+                    self.pointer = *at;
+                    return Progress::Done;
+                }
+            },
+            Step::Press(at) => match stage {
+                0 => {
+                    self.events.push(Event::PointerMoved(*at));
+                    return Progress::Continue;
+                }
+                1 => {
+                    self.events.push(self.button(*at, true));
+                    return Progress::Continue;
+                }
+                _ => {
                     self.pointer = *at;
                     return Progress::Done;
                 }

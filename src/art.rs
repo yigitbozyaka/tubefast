@@ -293,7 +293,7 @@ fn load(disk: Option<&Arc<Store>>, download: &dyn Fn(&str) -> Option<Vec<u8>>, u
 
 const HUE_BINS: usize = 24;
 pub const NEUTRAL_TINT: Color32 = Color32::from_rgb(20, 21, 24);
-const MIN_VIVID_SHARE: f32 = 0.012;
+const MIN_VIVID_SHARE: f32 = 0.004;
 
 fn dominant_vivid(image: &image::RgbaImage) -> Color32 {
     let mut weight = [0f32; HUE_BINS];

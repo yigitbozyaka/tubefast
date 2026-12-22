@@ -11,3 +11,6 @@
 - Lyrics are larger and easier to read, and scrolling them by hand shows a Follow lyrics button
 - Cards, rows and buttons press in slightly when clicked, and long queues scroll more smoothly
 - Shortcut hints show the key of your system, and Cmd or Ctrl K selects the search text
+- Pages and the now playing screen glow with the colour of the cover again, and a thin see-through gap beside the sidebar is gone
+- Lyrics fade at the edges and the Follow lyrics button sits inside the lyrics panel
+- Fancy letters in artist names show up instead of empty boxes
