@@ -285,6 +285,7 @@ impl Playback {
     }
 
     fn follow_player(&mut self) {
+        self.player.service();
         if let Some(error) = self.player.take_error() {
             let backwards = self.backwards;
             let next = if error.unavailable {

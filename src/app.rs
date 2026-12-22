@@ -9,7 +9,7 @@ use crate::library::{
 };
 use crate::media::Media;
 use crate::playback::{self, Playback, Replaced, Signal, Sleep, SleepChoice};
-use crate::player::{Player, Speaker, Status};
+use crate::player::{Player, Status};
 use crate::requests::{self, Ledger, SearchGate, Ticket, Typing};
 use crate::translate::{self, Failure};
 use crate::tray::{self, Closing, Tray};
@@ -431,7 +431,6 @@ pub struct App {
     replaced: Option<Replaced>,
     growing: Option<(Route, usize, usize)>,
     playback: Arc<Mutex<Playback>>,
-    speaker: Speaker,
     synced: u64,
     pub sleep: Sleep,
     pub sign_in: Option<SignIn>,
@@ -527,7 +526,7 @@ impl App {
             }
         });
         player.set_volume(saved.volume);
-        let speaker = Speaker::new();
+        player.use_system_output();
         let status = player.status();
         let playback = Playback::new(player, yt.clone(), signals.clone(), &saved);
         let playback = playback::run(playback, signaled);
@@ -587,7 +586,6 @@ impl App {
             replaced: None,
             growing: None,
             playback,
-            speaker,
             synced: 0,
             sleep: Sleep::Off,
             sign_in: None,
@@ -2001,11 +1999,7 @@ impl App {
 
     pub fn step_unseen(&mut self) -> (bool, bool) {
         let playback = self.playback.clone();
-        let reopened = self.speaker.poll_default_device();
         let mut playback = playback.lock().unwrap();
-        if let Some(reopened) = reopened {
-            self.speaker.install(reopened, &mut playback.player);
-        }
         self.sync(&mut playback);
         self.drain(&mut playback);
         let layered = hotkeys::layer_overlay();
@@ -2124,11 +2118,7 @@ impl eframe::App for App {
         }
         self.art.begin_frame(ctx);
         let playback = self.playback.clone();
-        let reopened = self.speaker.poll_default_device();
         let mut playback = playback.lock().unwrap();
-        if let Some(reopened) = reopened {
-            self.speaker.install(reopened, &mut playback.player);
-        }
         self.sync(&mut playback);
         if let Some(after) = self.drain(&mut playback) {
             ctx.request_repaint_after(after);

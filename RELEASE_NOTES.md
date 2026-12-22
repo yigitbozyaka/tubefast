@@ -18,3 +18,4 @@
 - A sleep timer in the player bar pauses the music after 15 to 60 minutes or at the end of the song, fading out softly
 - The sleep timer set to the end of the song now moves to the next song and waits there, ready to play
 - Tubefast opens faster because the sound output is prepared in the background
+- Tubefast lets go of the sound device after 10 seconds of pause, so it uses no CPU while idle and your Mac can sleep

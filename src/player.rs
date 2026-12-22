@@ -30,6 +30,7 @@ const URL_LIFETIME: Duration = Duration::from_secs(3 * 60 * 60);
 const URL_CACHE_ENTRIES: usize = 64;
 const SELFTEST_FAR_SEEK_MS: u64 = 20 * 60 * 1000;
 const DEVICE_POLL: Duration = Duration::from_secs(2);
+const RELEASE_AFTER: Duration = Duration::from_secs(10);
 const LOAD_RETRIES: u32 = 3;
 const RAMP_MS: u32 = 20;
 const STALL_AFTER: Duration = Duration::from_millis(700);
@@ -61,6 +62,17 @@ struct Shared {
     fading_out: AtomicBool,
     fade_ms: AtomicU32,
     error: Mutex<Option<ytm::StreamError>>,
+    carry: Mutex<Option<Carry>>,
+    #[cfg(feature = "capture")]
+    play_pressed: Mutex<Option<Instant>>,
+}
+
+struct Carry {
+    samples: Vec<f32>,
+    rate: u32,
+    channels: u16,
+    gain: f32,
+    epoch: u64,
 }
 
 struct StreamState {
@@ -544,6 +556,7 @@ struct PcmSource {
     channels: u16,
     starved: Option<Instant>,
     track_gain: f32,
+    epoch: u64,
     silent: bool,
     level: f32,
     target: f32,
@@ -554,7 +567,13 @@ struct PcmSource {
 
 impl PcmSource {
     fn new(chunks: Chunks, shared: Arc<Shared>, wake: Wake) -> Self {
-        Self {
+        let carried = shared
+            .carry
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|carry| carry.epoch == shared.epoch.load(Relaxed));
+        let mut source = Self {
             chunks,
             samples: vec![0.0; SILENCE_SAMPLES],
             at: 0,
@@ -562,13 +581,25 @@ impl PcmSource {
             channels: 2,
             starved: None,
             track_gain: 1.0,
+            epoch: 0,
             silent: true,
             level: 1.0,
             target: 1.0,
             step: 0.0,
             shared,
             wake,
+        };
+        if let Some(carry) = carried {
+            source.samples = carry.samples;
+            source.rate = carry.rate;
+            source.channels = carry.channels;
+            source.track_gain = carry.gain;
+            source.epoch = carry.epoch;
+            source.silent = false;
+            source.level = 0.0;
+            source.aim();
         }
+        source
     }
 
     fn aim(&mut self) {
@@ -617,6 +648,14 @@ impl PcmSource {
             self.starved = None;
             self.shared.buffering.store(false, Relaxed);
             self.shared.position_ms.store(chunk.start_ms, Relaxed);
+            #[cfg(feature = "capture")]
+            if let Some(pressed) = self.shared.play_pressed.lock().unwrap().take() {
+                crate::phase(&format!(
+                    "play to first sample took {:.0} ms",
+                    pressed.elapsed().as_secs_f32() * 1000.0
+                ));
+            }
+            self.epoch = chunk.epoch;
             self.rate = chunk.rate;
             self.channels = chunk.channels;
             self.track_gain = chunk.gain;
@@ -628,6 +667,20 @@ impl PcmSource {
         let since = *self.starved.get_or_insert_with(Instant::now);
         if since.elapsed() >= STALL_AFTER && !self.shared.paused.load(Relaxed) && !self.shared.buffering.swap(true, Relaxed) {
             (self.wake)();
+        }
+    }
+}
+
+impl Drop for PcmSource {
+    fn drop(&mut self) {
+        if !self.silent && self.at < self.samples.len() {
+            *self.shared.carry.lock().unwrap() = Some(Carry {
+                samples: self.samples.split_off(self.at),
+                rate: self.rate,
+                channels: self.channels,
+                gain: self.track_gain,
+                epoch: self.epoch,
+            });
         }
     }
 }
@@ -914,181 +967,158 @@ fn default_device() -> Option<String> {
     rodio::cpal::default_host().default_output_device()?.name().ok()
 }
 
-struct Probe<T> {
-    pending: Option<Receiver<T>>,
-    polled: Instant,
+enum Order {
+    Play,
+    Pause,
+    Lost(u64),
+    Quit,
 }
 
-impl<T: Send + 'static> Probe<T> {
-    fn new() -> Self {
-        Self {
-            pending: None,
-            polled: Instant::now(),
-        }
-    }
-
-    fn poll(&mut self, now: Instant, ask: impl FnOnce() -> Box<dyn FnOnce() -> T + Send>) -> Option<T> {
-        if let Some(pending) = &self.pending {
-            return match pending.try_recv() {
-                Ok(answer) => {
-                    self.pending = None;
-                    Some(answer)
-                }
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => {
-                    self.pending = None;
-                    None
-                }
-            };
-        }
-        if !poll_due(self.polled, now) {
-            return None;
-        }
-        self.polled = now;
-        let work = ask();
-        let (reply, answer) = mpsc::channel();
-        self.pending = Some(answer);
-        std::thread::spawn(move || {
-            let _ = reply.send(work());
-        });
-        None
-    }
+enum Event {
+    Opened(rodio::mixer::Mixer),
+    Closed,
+    Failed,
 }
 
-struct Hosted {
-    mixer: rodio::mixer::Mixer,
-    _release: Sender<()>,
+type Guard = Box<dyn std::any::Any>;
+
+trait Backend: Send + 'static {
+    fn open(&mut self, lost: Arc<dyn Fn() + Send + Sync>) -> Option<(rodio::mixer::Mixer, Guard)>;
+    fn default_device(&mut self) -> Option<String>;
 }
 
-type Opened = (Option<Hosted>, Option<String>);
+struct SystemOutput;
 
-pub struct Speaker {
-    stream: Option<Hosted>,
-    starting: Option<Receiver<Opened>>,
-    device: Option<String>,
-    device_lost: Arc<AtomicBool>,
-    probe: Probe<Option<String>>,
-}
-
-pub struct Reopened {
-    stream: Option<Hosted>,
-    device: Option<String>,
-    report_silence: bool,
-}
-
-fn device_changed(known: &Option<String>, current: &Option<String>, lost: bool) -> bool {
-    lost || known != current
-}
-
-fn poll_due(polled: Instant, now: Instant) -> bool {
-    now.saturating_duration_since(polled) >= DEVICE_POLL
-}
-
-fn host_stream(lost: Arc<AtomicBool>, opened: Sender<Opened>) {
-    std::thread::spawn(move || {
-        let Some(stream) = open_stream(&lost) else {
-            let _ = opened.send((None, None));
-            return;
+impl Backend for SystemOutput {
+    fn open(&mut self, lost: Arc<dyn Fn() + Send + Sync>) -> Option<(rodio::mixer::Mixer, Guard)> {
+        let notice_loss = move |error| {
+            if matches!(error, rodio::cpal::StreamError::DeviceNotAvailable) {
+                lost();
+            }
         };
-        let (release, held) = mpsc::channel::<()>();
-        let hosted = Hosted {
-            mixer: stream.mixer().clone(),
-            _release: release,
-        };
-        let _ = opened.send((Some(hosted), default_device()));
-        crate::wake::wake();
-        let _ = held.recv();
-        drop(stream);
-    });
-}
-
-fn open_stream(lost: &Arc<AtomicBool>) -> Option<rodio::OutputStream> {
-    lost.store(false, Relaxed);
-    let lost = lost.clone();
-    let notice_loss = move |error| {
-        lost.fetch_or(matches!(error, rodio::cpal::StreamError::DeviceNotAvailable), Relaxed);
-    };
-    let stream = rodio::OutputStreamBuilder::from_default_device()
-        .and_then(|device| device.with_error_callback(notice_loss).open_stream_or_fallback())
-        .or_else(|_| rodio::OutputStreamBuilder::open_default_stream());
-    stream.ok().map(|mut stream| {
-        stream.log_on_drop(false);
-        stream
-    })
-}
-
-impl Speaker {
-    pub fn new() -> Self {
-        let device_lost = Arc::<AtomicBool>::default();
-        let (opened, starting) = mpsc::channel();
-        host_stream(device_lost.clone(), opened);
-        Self {
-            stream: None,
-            starting: Some(starting),
-            device: None,
-            device_lost,
-            probe: Probe::new(),
-        }
-    }
-
-    pub fn poll_default_device(&mut self) -> Option<Reopened> {
-        if let Some(starting) = &self.starting {
-            return match starting.try_recv() {
-                Ok((stream, device)) => {
-                    self.starting = None;
-                    Some(Reopened {
-                        device: device.filter(|_| stream.is_some()),
-                        stream,
-                        report_silence: true,
-                    })
-                }
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => {
-                    self.starting = None;
-                    Some(Reopened {
-                        stream: None,
-                        device: None,
-                        report_silence: true,
-                    })
-                }
-            };
-        }
-        let (known, lost) = (self.device.clone(), self.device_lost.clone());
-        let current = self.probe.poll(Instant::now(), move || {
-            Box::new(move || {
-                let current = default_device();
-                if device_changed(&known, &current, lost.load(Relaxed)) {
-                    crate::wake::wake();
-                }
-                current
-            })
-        })?;
-        if !device_changed(&self.device, &current, self.device_lost.load(Relaxed)) {
-            return None;
-        }
-        let report_silence = self.stream.take().is_some();
-        let (opened, reply) = mpsc::channel();
-        host_stream(self.device_lost.clone(), opened);
-        let stream = reply.recv().ok().and_then(|(stream, _)| stream);
-        let device = current.filter(|_| stream.is_some());
-        Some(Reopened {
-            stream,
-            device,
-            report_silence,
+        let stream = rodio::OutputStreamBuilder::from_default_device()
+            .and_then(|device| device.with_error_callback(notice_loss).open_stream_or_fallback())
+            .or_else(|_| rodio::OutputStreamBuilder::open_default_stream());
+        stream.ok().map(|mut stream| {
+            stream.log_on_drop(false);
+            (stream.mixer().clone(), Box::new(stream) as Guard)
         })
     }
 
-    pub fn install(&mut self, reopened: Reopened, player: &mut Player) {
-        let paused = player.wants_paused();
-        player.disconnect();
-        self.stream = reopened.stream;
-        self.device = reopened.device;
-        if let Some(stream) = &self.stream {
-            player.connect(&stream.mixer);
+    fn default_device(&mut self) -> Option<String> {
+        default_device()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Timing {
+    release_after: Duration,
+    poll: Duration,
+}
+
+const SYSTEM_TIMING: Timing = Timing {
+    release_after: RELEASE_AFTER,
+    poll: DEVICE_POLL,
+};
+
+struct Output {
+    orders: Sender<Order>,
+    events: Receiver<Event>,
+}
+
+impl Output {
+    fn start(backend: impl Backend, timing: Timing, wake: Wake) -> Self {
+        let (orders, inbox) = mpsc::channel();
+        let (outbox, events) = mpsc::channel();
+        let loop_back = orders.clone();
+        std::thread::spawn(move || host_output(backend, timing, inbox, loop_back, outbox, wake));
+        Self { orders, events }
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        let _ = self.orders.send(Order::Quit);
+    }
+}
+
+fn host_output(
+    mut backend: impl Backend,
+    timing: Timing,
+    inbox: Receiver<Order>,
+    loop_back: Sender<Order>,
+    outbox: Sender<Event>,
+    wake: Wake,
+) {
+    let mut held: Option<Guard> = None;
+    let mut generation = 0u64;
+    let mut active = false;
+    let mut idle_since: Option<Instant> = None;
+    let mut device: Option<String> = None;
+    let mut probe_at = Instant::now();
+    let tell = |event: Event| {
+        let _ = outbox.send(event);
+        wake();
+    };
+    loop {
+        let received = if held.is_some() {
+            let next = idle_since.map_or(probe_at, |since| (since + timing.release_after).min(probe_at));
+            inbox.recv_timeout(next.saturating_duration_since(Instant::now()))
+        } else {
+            inbox.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        let mut open_now = false;
+        match received {
+            Ok(Order::Play) => {
+                active = true;
+                idle_since = None;
+                open_now = held.is_none();
+            }
+            Ok(Order::Pause) => {
+                active = false;
+                if held.is_some() && idle_since.is_none() {
+                    idle_since = Some(Instant::now());
+                }
+            }
+            Ok(Order::Lost(seen)) if seen == generation && held.is_some() => {
+                held = None;
+                tell(Event::Closed);
+                open_now = active;
+            }
+            Ok(Order::Lost(_)) | Err(RecvTimeoutError::Timeout) => {}
+            Ok(Order::Quit) | Err(RecvTimeoutError::Disconnected) => break,
         }
-        player.set_paused(paused);
-        if reopened.report_silence && self.stream.is_none() {
-            player.fail(NO_OUTPUT);
+        let now = Instant::now();
+        if held.is_some() {
+            if idle_since.is_some_and(|since| now >= since + timing.release_after) {
+                held = None;
+                idle_since = None;
+                tell(Event::Closed);
+            } else if now >= probe_at {
+                probe_at = now + timing.poll;
+                if backend.default_device() != device {
+                    held = None;
+                    tell(Event::Closed);
+                    open_now = active;
+                }
+            }
+        }
+        if open_now {
+            generation += 1;
+            let (seen, sender) = (generation, Mutex::new(loop_back.clone()));
+            let lost = Arc::new(move || {
+                let _ = sender.lock().unwrap().send(Order::Lost(seen));
+            });
+            match backend.open(lost) {
+                Some((mixer, guard)) => {
+                    held = Some(guard);
+                    device = backend.default_device();
+                    probe_at = Instant::now() + timing.poll;
+                    idle_since = (!active).then(Instant::now);
+                    tell(Event::Opened(mixer));
+                }
+                None => tell(Event::Failed),
+            }
         }
     }
 }
@@ -1130,6 +1160,8 @@ pub struct Player {
     wake: Wake,
     volume: f32,
     wanted_paused: AtomicBool,
+    output: Option<Output>,
+    no_output: bool,
     yt: Arc<ytm::Client>,
     urls: Urls,
 }
@@ -1153,6 +1185,8 @@ impl Player {
             wake,
             volume: if cfg!(feature = "capture") { 0.0 } else { 1.0 },
             wanted_paused: AtomicBool::new(true),
+            output: None,
+            no_output: true,
             yt,
             urls,
         }
@@ -1162,18 +1196,45 @@ impl Player {
         Status(self.shared.clone())
     }
 
-    fn connect(&mut self, mixer: &rodio::mixer::Mixer) {
-        let sink = rodio::Sink::connect_new(mixer);
-        sink.pause();
-        self.shared.paused.store(true, Relaxed);
-        sink.set_volume(self.volume * self.volume);
-        sink.append(PcmSource::new(self.chunks.clone(), self.shared.clone(), self.wake.clone()));
-        self.sink = Some(sink);
+    pub fn use_system_output(&mut self) {
+        self.attach_output(SystemOutput, SYSTEM_TIMING);
     }
 
-    fn disconnect(&mut self) {
+    fn attach_output(&mut self, backend: impl Backend, timing: Timing) {
+        self.output = Some(Output::start(backend, timing, self.wake.clone()));
+        self.no_output = false;
+    }
+
+    pub fn service(&mut self) {
+        while let Some(event) = self.output.as_ref().and_then(|output| output.events.try_recv().ok()) {
+            match event {
+                Event::Opened(mixer) => {
+                    self.no_output = false;
+                    self.connect(&mixer);
+                }
+                Event::Closed => self.sink = None,
+                Event::Failed => {
+                    self.no_output = true;
+                    self.sink = None;
+                    self.shared.paused.store(true, Relaxed);
+                    self.fail(NO_OUTPUT);
+                }
+            }
+        }
+    }
+
+    fn connect(&mut self, mixer: &rodio::mixer::Mixer) {
         self.sink = None;
-        self.shared.paused.store(true, Relaxed);
+        let sink = rodio::Sink::connect_new(mixer);
+        sink.pause();
+        sink.set_volume(self.volume * self.volume);
+        sink.append(PcmSource::new(self.chunks.clone(), self.shared.clone(), self.wake.clone()));
+        let paused = self.wanted_paused.load(Relaxed);
+        self.shared.paused.store(paused, Relaxed);
+        if !paused {
+            sink.play();
+        }
+        self.sink = Some(sink);
     }
 
     fn fail(&self, message: &str) {
@@ -1217,13 +1278,16 @@ impl Player {
         let _ = self.commands.send(Cmd::Seek { ms, epoch });
     }
 
-    pub fn wants_paused(&self) -> bool {
-        self.wanted_paused.load(Relaxed)
-    }
-
     pub fn set_paused(&self, paused: bool) {
         self.wanted_paused.store(paused, Relaxed);
-        self.shared.paused.store(paused || self.sink.is_none(), Relaxed);
+        #[cfg(feature = "capture")]
+        if !paused && self.shared.paused.load(Relaxed) {
+            self.shared.play_pressed.lock().unwrap().get_or_insert_with(Instant::now);
+        }
+        self.shared.paused.store(paused || self.no_output, Relaxed);
+        if let Some(output) = &self.output {
+            let _ = output.orders.send(if paused { Order::Pause } else { Order::Play });
+        }
         if let Some(sink) = &self.sink {
             if paused { sink.pause() } else { sink.play() }
         }
@@ -1553,42 +1617,218 @@ mod tests {
         assert!(!first.live() && second.live());
     }
 
-    #[test]
-    fn the_device_is_reopened_only_when_it_changed_or_was_lost() {
-        let speakers = Some("Speakers".to_owned());
-        assert!(!device_changed(&speakers, &speakers.clone(), false));
-        assert!(device_changed(&speakers, &speakers.clone(), true));
-        assert!(device_changed(&speakers, &Some("Headphones".to_owned()), false));
-        assert!(device_changed(&speakers, &None, false));
-        let now = Instant::now();
-        let mut probe = Probe::new();
-        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let ask = |started: &Arc<std::sync::atomic::AtomicUsize>| {
-            let started = started.clone();
-            move || -> Box<dyn FnOnce() -> u8 + Send> {
-                started.fetch_add(1, Relaxed);
-                Box::new(|| {
-                    std::thread::sleep(Duration::from_millis(30));
-                    7
-                })
-            }
-        };
-        let later = probe.polled + DEVICE_POLL;
-        assert_eq!(probe.poll(later, ask(&started)), None);
-        assert_eq!(probe.poll(later + DEVICE_POLL, ask(&started)), None);
-        assert_eq!(started.load(Relaxed), 1);
-        let mut answer = None;
-        for _ in 0..200 {
-            answer = probe.poll(later + DEVICE_POLL, ask(&started));
-            if answer.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
+    use std::sync::atomic::AtomicUsize;
+
+    type LostNotice = Arc<dyn Fn() + Send + Sync>;
+
+    #[derive(Clone, Default)]
+    struct Fake {
+        opens: Arc<AtomicUsize>,
+        closes: Arc<AtomicUsize>,
+        device: Arc<Mutex<Option<String>>>,
+        lost: Arc<Mutex<Option<LostNotice>>>,
+    }
+
+    struct Held(Arc<AtomicUsize>);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Relaxed);
         }
-        assert_eq!(answer, Some(7));
-        assert_eq!(started.load(Relaxed), 1);
-        assert!(!poll_due(now, now));
-        assert!(poll_due(now, now + DEVICE_POLL));
+    }
+
+    impl Backend for Fake {
+        fn open(&mut self, lost: Arc<dyn Fn() + Send + Sync>) -> Option<(rodio::mixer::Mixer, Guard)> {
+            self.opens.fetch_add(1, Relaxed);
+            *self.lost.lock().unwrap() = Some(lost);
+            Some((rodio::mixer::mixer(2, 44_100).0, Box::new(Held(self.closes.clone()))))
+        }
+
+        fn default_device(&mut self) -> Option<String> {
+            self.device.lock().unwrap().clone()
+        }
+    }
+
+    const QUICK: Timing = Timing {
+        release_after: Duration::from_millis(80),
+        poll: Duration::from_millis(20),
+    };
+
+    fn fake_output() -> (Output, Fake) {
+        let fake = Fake::default();
+        (Output::start(fake.clone(), QUICK, Arc::new(|| {})), fake)
+    }
+
+    fn next_event(output: &Output) -> Event {
+        output.events.recv_timeout(Duration::from_secs(3)).expect("an output event")
+    }
+
+    fn opened(fake: &Fake) -> usize {
+        fake.opens.load(Relaxed)
+    }
+
+    fn closed(fake: &Fake) -> usize {
+        fake.closes.load(Relaxed)
+    }
+
+    #[test]
+    fn the_output_is_released_after_the_pause_delay_and_not_before() {
+        let (output, fake) = fake_output();
+        assert_eq!(opened(&fake), 0);
+        output.orders.send(Order::Play).unwrap();
+        assert!(matches!(next_event(&output), Event::Opened(_)));
+        output.orders.send(Order::Pause).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(closed(&fake), 0);
+        assert!(matches!(next_event(&output), Event::Closed));
+        assert_eq!((opened(&fake), closed(&fake)), (1, 1));
+    }
+
+    #[test]
+    fn playing_again_before_the_delay_keeps_the_output() {
+        let (output, fake) = fake_output();
+        output.orders.send(Order::Play).unwrap();
+        assert!(matches!(next_event(&output), Event::Opened(_)));
+        output.orders.send(Order::Pause).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        output.orders.send(Order::Play).unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!((opened(&fake), closed(&fake)), (1, 0));
+        assert!(output.events.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_device_change_while_released_waits_for_the_next_play() {
+        let (output, fake) = fake_output();
+        *fake.device.lock().unwrap() = Some("Speakers".to_owned());
+        output.orders.send(Order::Play).unwrap();
+        assert!(matches!(next_event(&output), Event::Opened(_)));
+        output.orders.send(Order::Pause).unwrap();
+        assert!(matches!(next_event(&output), Event::Closed));
+        *fake.device.lock().unwrap() = Some("Headphones".to_owned());
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(opened(&fake), 1);
+        assert!(output.events.try_recv().is_err());
+        output.orders.send(Order::Play).unwrap();
+        assert!(matches!(next_event(&output), Event::Opened(_)));
+        assert_eq!(opened(&fake), 2);
+    }
+
+    #[test]
+    fn a_device_change_while_playing_reopens_without_a_new_play() {
+        let (output, fake) = fake_output();
+        *fake.device.lock().unwrap() = Some("Speakers".to_owned());
+        output.orders.send(Order::Play).unwrap();
+        assert!(matches!(next_event(&output), Event::Opened(_)));
+        *fake.device.lock().unwrap() = Some("Headphones".to_owned());
+        assert!(matches!(next_event(&output), Event::Closed));
+        assert!(matches!(next_event(&output), Event::Opened(_)));
+        assert_eq!((opened(&fake), closed(&fake)), (2, 1));
+    }
+
+    #[test]
+    fn a_lost_device_reopens_only_while_playing() {
+        let (output, fake) = fake_output();
+        output.orders.send(Order::Play).unwrap();
+        assert!(matches!(next_event(&output), Event::Opened(_)));
+        let lost = fake.lost.lock().unwrap().clone().unwrap();
+        lost();
+        assert!(matches!(next_event(&output), Event::Closed));
+        assert!(matches!(next_event(&output), Event::Opened(_)));
+        let lost = fake.lost.lock().unwrap().clone().unwrap();
+        output.orders.send(Order::Pause).unwrap();
+        lost();
+        assert!(matches!(next_event(&output), Event::Closed));
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(opened(&fake), 2);
+    }
+
+    #[test]
+    fn rapid_play_and_pause_open_the_output_once() {
+        let (output, fake) = fake_output();
+        for _ in 0..40 {
+            output.orders.send(Order::Play).unwrap();
+            output.orders.send(Order::Pause).unwrap();
+        }
+        output.orders.send(Order::Play).unwrap();
+        assert!(matches!(next_event(&output), Event::Opened(_)));
+        output.orders.send(Order::Pause).unwrap();
+        assert!(matches!(next_event(&output), Event::Closed));
+        assert_eq!((opened(&fake), closed(&fake)), (1, 1));
+    }
+
+    #[test]
+    fn the_player_shows_playing_at_once_and_connects_when_the_output_opens() {
+        let yt = Arc::new(ytm::Client::new(String::new()));
+        let mut player = Player::new(yt, || {});
+        let fake = Fake::default();
+        player.attach_output(fake.clone(), QUICK);
+        assert!(player.paused());
+        player.set_paused(false);
+        assert!(!player.paused());
+        let mut waited = 0;
+        while player.sink.is_none() && waited < 300 {
+            player.service();
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        assert!(player.sink.is_some() && !player.paused());
+        player.set_paused(true);
+        while player.sink.is_some() && waited < 600 {
+            player.service();
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        assert!(player.sink.is_none() && player.paused());
+        player.set_paused(false);
+        assert!(!player.paused());
+        while player.sink.is_none() && waited < 900 {
+            player.service();
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        assert!(player.sink.is_some());
+        assert_eq!(opened(&fake), 2);
+    }
+
+    #[test]
+    fn a_released_output_resumes_at_the_exact_sample_with_a_soft_start() {
+        let shared = Arc::new(Shared::default());
+        let (pcm, chunks) = mpsc::sync_channel(QUEUED_CHUNKS);
+        let chunks: Chunks = Arc::new(Mutex::new(chunks));
+        let ramp: Vec<f32> = (0..4_000).map(|n| n as f32 / 4_000.0).collect();
+        pcm.try_send(Chunk {
+            samples: ramp.clone(),
+            ..lone_chunk(0, 500)
+        })
+        .unwrap();
+        let mut first = PcmSource::new(chunks.clone(), shared.clone(), Arc::new(|| {}));
+        let heard: Vec<f32> = first.by_ref().skip(SILENCE_SAMPLES).take(1_000).collect();
+        assert_eq!(heard.len(), 1_000);
+        drop(first);
+        let mut second = PcmSource::new(chunks, shared, Arc::new(|| {}));
+        let resumed: Vec<f32> = second.by_ref().take(3_000).collect();
+        assert!(resumed[0] < 0.001);
+        assert!(resumed[1] > resumed[0] && resumed[1] < ramp[1_001]);
+        assert_eq!(resumed[2_999], ramp[3_999]);
+    }
+
+    #[test]
+    fn audio_left_over_from_before_a_seek_is_not_resumed() {
+        let shared = Arc::new(Shared::default());
+        let (pcm, chunks) = mpsc::sync_channel(QUEUED_CHUNKS);
+        let chunks: Chunks = Arc::new(Mutex::new(chunks));
+        pcm.try_send(Chunk {
+            samples: vec![0.5; 4_000],
+            ..lone_chunk(0, 0)
+        })
+        .unwrap();
+        let mut first = PcmSource::new(chunks.clone(), shared.clone(), Arc::new(|| {}));
+        let _ = first.by_ref().take(SILENCE_SAMPLES + 10).count();
+        drop(first);
+        shared.epoch.fetch_add(1, Relaxed);
+        let second = PcmSource::new(chunks, shared, Arc::new(|| {}));
+        assert!(second.samples.iter().all(|sample| *sample == 0.0));
     }
 
     #[test]
