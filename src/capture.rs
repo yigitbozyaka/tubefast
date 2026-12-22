@@ -346,7 +346,7 @@ impl Capture {
                 app.apply(Action::ShowLyrics(true), playback);
             }
             Step::Queue => {
-                if !app.saved.queue_open {
+                if !app.queue_shown() {
                     app.apply(Action::ToggleQueue, playback);
                 }
             }

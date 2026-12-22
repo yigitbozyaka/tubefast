@@ -53,6 +53,7 @@ const SIDEBAR_COMPACT_ROW: f32 = 36.0;
 const SIDEBAR_FOLDER_ROW: f32 = 38.0;
 const SIDEBAR_FOLDER_COMPACT_ROW: f32 = 34.0;
 const QUEUE_ROOM: f32 = 804.0;
+const QUEUE_DISMISSED: &str = "queue-dismissed";
 const PANEL_TOGGLE_TOP: f32 = 39.0;
 const PANEL_TOGGLE_INSET: f32 = 30.0;
 const PANEL_TOGGLE_SIDE: f32 = 40.0;
@@ -90,6 +91,13 @@ const SETTING_ROW: f32 = 48.0;
 const HOTKEY_ROW: f32 = 56.0;
 const STATUS_ROW: f32 = 26.0;
 const SECTION_GAP: f32 = 32.0;
+const HOME_SECTION_GAP: f32 = 32.0;
+const HOME_CARD_GAP: f32 = 18.0;
+const HOME_COMPACT_ROW: f32 = 68.0;
+const HOME_COMPACT_ART: f32 = 52.0;
+const CONTINUE_ART: f32 = 88.0;
+const CONTINUE_HEIGHT: f32 = 120.0;
+const CONTINUE_WIDTH: f32 = 560.0;
 const OVERLAY_TITLE: &str = "Tubefast overlay";
 const OVERLAY_CLOSE_DIM: f32 = 0.22;
 pub const OVERLAY_WIDTH: f32 = 340.0;
@@ -522,6 +530,18 @@ impl TitleBar {
     fn paint(&mut self, _color: Color32) {}
 }
 
+fn queue_dismissed(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp::<bool>(Id::new(QUEUE_DISMISSED)).unwrap_or(false))
+}
+
+fn toggle_queue(ctx: &egui::Context, out: &mut Vec<Action>) {
+    if queue_dismissed(ctx) {
+        ctx.data_mut(|data| data.remove_temp::<bool>(Id::new(QUEUE_DISMISSED)));
+    } else {
+        out.push(Action::ToggleQueue);
+    }
+}
+
 pub fn draw(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
     let mut out = Vec::new();
     let plain = |fill: Color32| Frame::new().fill(fill);
@@ -560,10 +580,19 @@ pub fn draw(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
             .show_separator_line(false)
             .frame(plain(PANEL))
             .show(ctx, |ui| sidebar(app, ui, &mut out));
-        let queue_wanted = app.saved.queue_open;
+        let queue_wanted = app.queue_shown();
         let queue_width = usable_queue_width(app.saved.queue_width);
         let queue_fits = queue_wanted && ctx.content_rect().width() >= QUEUE_ROOM + queue_width;
-        let queue_instead = queue_wanted && !queue_fits;
+        let route_seen = Id::new("queue-route");
+        let route_now = Id::new(app.route());
+        let moved = ctx.data_mut(|data| data.get_temp::<Id>(route_seen).is_some_and(|seen| seen != route_now));
+        ctx.data_mut(|data| data.insert_temp(route_seen, route_now));
+        if queue_fits || !queue_wanted {
+            ctx.data_mut(|data| data.remove_temp::<bool>(Id::new(QUEUE_DISMISSED)));
+        } else if moved {
+            ctx.data_mut(|data| data.insert_temp(Id::new(QUEUE_DISMISSED), true));
+        }
+        let queue_instead = queue_wanted && !queue_fits && !queue_dismissed(ctx);
         forget_scroll(false);
         let beside = Id::new("queue-beside");
         if !queue_wanted || ctx.data(|data| data.get_temp::<bool>(beside)) != Some(queue_fits) {
@@ -583,10 +612,10 @@ pub fn draw(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
             } else {
                 content(app, ui, &mut out);
             }
-            if !queue_wanted {
+            if !queue_fits && !queue_instead {
                 let slot = panel_toggle_slot(ui.max_rect().top(), window_right);
                 if panel_toggle(ui, slot, Id::new("queue-expand"), icon::CARET_LINE_LEFT, "Show now playing panel").clicked() {
-                    out.push(Action::ToggleQueue);
+                    toggle_queue(ctx, &mut out);
                 }
             }
         });
@@ -1449,7 +1478,7 @@ fn card(ui: &Ui, cx: &mut Cx, items: &[Item], index: usize, cell: Rect, id: Id) 
     song_menu(&response, cx, item);
 }
 
-fn compact(ui: &Ui, cx: &mut Cx, items: &[Item], index: usize, cell: Rect, id: Id) {
+fn compact(ui: &Ui, cx: &mut Cx, items: &[Item], index: usize, cell: Rect, id: Id, large: bool) {
     let item = &items[index];
     let response = ui.interact(cell, id, Sense::click());
     let hover = ui.ctx().animate_bool_with_time(
@@ -1459,8 +1488,9 @@ fn compact(ui: &Ui, cx: &mut Cx, items: &[Item], index: usize, cell: Rect, id: I
     );
     let playing = cx.is_playing(item);
     ui.painter().rect_filled(cell, ROW_RADIUS, veil(0.06 * hover));
-    let art = Rect::from_min_size(pos2(cell.left() + 8.0, cell.center().y - 24.0), Vec2::splat(48.0));
-    artwork(ui, cx.art, cx.covers.of(item), art, if item.is_artist { 24.0 } else { 6.0 });
+    let side = if large { HOME_COMPACT_ART } else { 48.0 };
+    let art = Rect::from_min_size(pos2(cell.left() + 8.0, cell.center().y - side / 2.0), Vec2::splat(side));
+    artwork(ui, cx.art, cx.covers.of(item), art, if item.is_artist { side / 2.0 } else { 6.0 });
     if playing {
         ui.painter().rect_filled(art, 6.0, shade(0.6));
         bars(ui, art.center(), !cx.paused);
@@ -1506,10 +1536,61 @@ fn grid(ui: &mut Ui, count: usize, columns: usize, cell: Vec2, gap: Vec2, mut pa
     }
 }
 
-fn section_view(ui: &mut Ui, cx: &mut Cx, section: &Section, id: Id, numbered: bool, fetchable: bool, loading: bool) -> bool {
+#[derive(Clone, Copy)]
+struct SectionLook {
+    title: f32,
+    home: bool,
+}
+
+impl SectionLook {
+    const PLAIN: Self = Self { title: 20.0, home: false };
+
+    fn gap(self) -> f32 {
+        if self.home { HOME_CARD_GAP } else { CARD_GAP }
+    }
+}
+
+fn continue_card(ui: &Ui, cx: &mut Cx, items: &[Item], cell: Rect, id: Id) {
+    let item = &items[0];
+    let response = ui.interact(cell, id, Sense::click());
+    let hover = hover_of(ui, &response);
+    let playing = cx.is_playing(item);
+    ui.painter().rect_filled(cell, CARD_RADIUS + 2.0, veil(0.05 + 0.04 * hover));
+    ui.painter()
+        .rect_stroke(cell, CARD_RADIUS + 2.0, Stroke::new(1.0, veil(0.06 + 0.05 * hover)), StrokeKind::Inside);
+    let art = Rect::from_min_size(cell.min + vec2(16.0, 16.0), Vec2::splat(CONTINUE_ART));
+    artwork(ui, cx.art, cx.covers.of(item), art, if item.is_artist { CONTINUE_ART / 2.0 } else { ART_RADIUS });
+    let button = Rect::from_center_size(pos2(cell.right() - 16.0 - 20.0, cell.center().y), Vec2::splat(40.0));
+    let left = art.right() + 18.0;
+    let width = (button.left() - left - 14.0).max(60.0);
+    let title = if playing { ACCENT } else { TEXT };
+    label(ui, pos2(left, cell.center().y - 12.0), Align2::LEFT_CENTER, &item.title, bold(20.0), title, width);
+    byline(ui, cx.out, item, id.with("artist"), pos2(left, cell.center().y + 14.0), sans(14.0), width);
+    let lit = 0.78 + 0.22 * hover;
+    ui.painter().circle_filled(button.center(), 20.0, ACCENT.gamma_multiply(lit));
+    let symbol = if playing && !cx.paused { icon::PAUSE } else { icon::PLAY };
+    ui.painter()
+        .text(button.center(), Align2::CENTER_CENTER, symbol, solid(18.0), ON_ACCENT);
+    describe(&response, &item.title);
+    if response.clicked() {
+        cx.activate(items, 0);
+    }
+    song_menu(&response, cx, &items[0]);
+}
+
+fn section_view(
+    ui: &mut Ui,
+    cx: &mut Cx,
+    section: &Section,
+    id: Id,
+    numbered: bool,
+    fetchable: bool,
+    loading: bool,
+    look: SectionLook,
+) -> bool {
     let (title, layout, items) = (section.title.as_str(), section.layout, section.items.as_slice());
     let width = ui.available_width();
-    let (cards, card_width) = columns(width, CARD_MIN, CARD_GAP);
+    let (cards, card_width) = columns(width, CARD_MIN, look.gap());
     let (cells, cell_width) = columns(width, COMPACT_MIN, 12.0);
     let visible = match layout {
         Layout::Cards => cards,
@@ -1520,8 +1601,8 @@ fn section_view(ui: &mut Ui, cx: &mut Cx, section: &Section, id: Id, numbered: b
     let foldable = remote || items.len() > visible;
     let mut open = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
     if !title.is_empty() || foldable {
-        let (row, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
-        label(ui, row.left_center(), Align2::LEFT_CENTER, title, bold(20.0), TEXT, width - 120.0);
+        let (row, _) = ui.allocate_exact_size(vec2(width, look.title + 12.0), Sense::hover());
+        label(ui, row.left_center(), Align2::LEFT_CENTER, title, bold(look.title), TEXT, width - 120.0);
         if loading {
             egui::Spinner::new()
                 .color(ACCENT)
@@ -1537,16 +1618,20 @@ fn section_view(ui: &mut Ui, cx: &mut Cx, section: &Section, id: Id, numbered: b
     }
     let shown = if open { items.len() } else { items.len().min(visible) };
     match layout {
+        Layout::Cards if look.home && items.len() == 1 => {
+            let (cell, _) = ui.allocate_exact_size(vec2(width.min(CONTINUE_WIDTH), CONTINUE_HEIGHT), Sense::hover());
+            continue_card(ui, cx, items, cell, id.with(0));
+        }
         Layout::Cards => {
             let cell = vec2(card_width, card_width + CARD_TEXT);
-            grid(ui, shown, cards, cell, vec2(CARD_GAP, 14.0), |ui, index, rect| {
+            grid(ui, shown, cards, cell, vec2(look.gap(), 14.0), |ui, index, rect| {
                 card(ui, cx, items, index, rect, id.with(index))
             });
         }
         Layout::Compact => {
-            let cell = vec2(cell_width, 64.0);
+            let cell = vec2(cell_width, if look.home { HOME_COMPACT_ROW } else { 64.0 });
             grid(ui, shown, cells, cell, vec2(12.0, 2.0), |ui, index, rect| {
-                compact(ui, cx, items, index, rect, id.with(index))
+                compact(ui, cx, items, index, rect, id.with(index), look.home)
             });
         }
         Layout::Tracks => {
@@ -1806,7 +1891,20 @@ fn page(ui: &mut Ui, cx: &mut Cx, load: Option<&Load>, pinned: &[Item], sidebar:
                 );
             }
             for (index, section) in page.sections.iter().enumerate() {
-                ui.add_space(if index == 0 && page.header.is_none() { 4.0 } else { 30.0 });
+                let home = page.header.is_none() && query.is_none();
+                ui.add_space(match (index == 0 && page.header.is_none(), home) {
+                    (true, _) => 4.0,
+                    (false, true) => HOME_SECTION_GAP,
+                    _ => 30.0,
+                });
+                let look = if home {
+                    SectionLook {
+                        title: if index == 0 { 28.0 } else { 22.0 },
+                        home: true,
+                    }
+                } else {
+                    SectionLook::PLAIN
+                };
                 let numbered = section.layout == Layout::Tracks
                     && page
                         .header
@@ -1822,6 +1920,7 @@ fn page(ui: &mut Ui, cx: &mut Cx, load: Option<&Load>, pinned: &[Item], sidebar:
                     numbered,
                     page.header.as_ref().is_some_and(|header| header.is_artist),
                     loading,
+                    look,
                 ) {
                     cx.out.push(Action::ShowAll(index));
                 }
@@ -6092,7 +6191,7 @@ fn player_bar(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Scrub {
         out.push(Action::Volume(if volume > 0.0 { 0.0 } else { restored }));
     }
     right -= 38.0;
-    let queue = if app.saved.queue_open { ACCENT } else { MUTED };
+    let queue = if app.queue_shown() && !queue_dismissed(ui.ctx()) { ACCENT } else { MUTED };
     if icon_button(
         ui,
         Rect::from_center_size(pos2(right, mid), Vec2::splat(34.0)),
@@ -6104,7 +6203,7 @@ fn player_bar(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Scrub {
     )
     .clicked()
     {
-        out.push(Action::ToggleQueue);
+        toggle_queue(ui.ctx(), out);
     }
     right -= 38.0;
     let singing = app.expanded && app.saved.lyrics_open;

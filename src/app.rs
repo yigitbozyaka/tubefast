@@ -464,6 +464,7 @@ pub struct App {
     pub overlay_open: bool,
     pub overlay_origin: Option<[f32; 2]>,
     pub overlay_snapping: bool,
+    pub queue_forced: bool,
     #[cfg(all(unix, not(target_os = "macos")))]
     pub layer_overlay: std::cell::OnceCell<Option<crate::overlay_wayland::Handle>>,
     pub notes: Vec<String>,
@@ -601,6 +602,7 @@ impl App {
             overlay_open: false,
             overlay_origin: None,
             overlay_snapping: false,
+            queue_forced: false,
             #[cfg(all(unix, not(target_os = "macos")))]
             layer_overlay: std::cell::OnceCell::new(),
             notes: if fresh_version { release_notes(RELEASE_NOTES) } else { Vec::new() },
@@ -931,6 +933,10 @@ impl App {
         } else if !minimized && (size.x < floor.x - 1.0 || size.y < floor.y - 1.0) {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(wanted));
         }
+    }
+
+    pub fn queue_shown(&self) -> bool {
+        self.saved.queue_open && (self.queue_forced || self.now_playing().is_some())
     }
 
     pub fn now_playing(&self) -> Option<&Item> {
@@ -1755,7 +1761,11 @@ impl App {
                     self.library_tab = LibraryTab::Folders;
                 }
             }
-            Action::ToggleQueue => self.saved.queue_open ^= true,
+            Action::ToggleQueue => {
+                let opening = !self.queue_shown();
+                self.saved.queue_open = opening;
+                self.queue_forced = opening;
+            }
             Action::QueueWidth(width) => self.saved.queue_width = usable_queue_width(width),
             Action::ToggleShuffle => playback.toggle_shuffle(),
             Action::CycleRepeat => playback.cycle_repeat(),
