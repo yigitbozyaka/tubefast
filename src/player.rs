@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64,
-    Ordering::{AcqRel, Relaxed, Release},
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
@@ -50,6 +50,8 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 type Gate = Arc<dyn Fn() -> bool + Send + Sync>;
 type Chunks = Arc<Mutex<Receiver<Chunk>>>;
 type Urls = Arc<Mutex<HashMap<String, (Instant, ytm::Stream)>>>;
+#[cfg(test)]
+type Hook = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 struct Shared {
@@ -61,7 +63,8 @@ struct Shared {
     loading: AtomicBool,
     buffering: AtomicBool,
     paused: AtomicBool,
-    ended: AtomicBool,
+    ended: AtomicU64,
+    handed_off: AtomicBool,
     failed: AtomicBool,
     even_volume: AtomicBool,
     fading_out: AtomicBool,
@@ -72,8 +75,29 @@ struct Shared {
     transition: Mutex<Transition>,
     #[cfg(test)]
     queued_end: AtomicU64,
+    #[cfg(test)]
+    before_publish: Mutex<Option<Hook>>,
     #[cfg(feature = "capture")]
     play_pressed: Mutex<Option<Instant>>,
+}
+
+impl Shared {
+    fn publish_end(&self, epoch: u64) {
+        self.ended.store(epoch + 1, Release);
+    }
+
+    fn take_end(&self) -> bool {
+        self.ended.swap(0, AcqRel) == self.epoch.load(Relaxed) + 1
+    }
+
+    fn if_current<T>(&self, generation: u64, publish: impl FnOnce(&mut Transition) -> T) -> Option<T> {
+        #[cfg(test)]
+        if let Some(hook) = self.before_publish.lock().unwrap().take() {
+            hook();
+        }
+        let mut transition = self.transition.lock().unwrap();
+        (self.generation.load(Relaxed) == generation).then(|| publish(&mut transition))
+    }
 }
 
 struct Carry {
@@ -158,9 +182,15 @@ struct Candidate {
     ready: Option<Box<Prepared>>,
 }
 
+struct Handoff {
+    track: Track,
+    drained: bool,
+    epoch: u64,
+}
+
 #[derive(Default)]
 struct Transition {
-    decoder: Option<Sender<Cmd>>,
+    handoff: Option<Handoff>,
     plan: Option<Plan>,
     candidate: Option<Candidate>,
     committed: Option<usize>,
@@ -217,6 +247,9 @@ impl Transition {
     }
 
     fn commit(&mut self, shared: &Shared) -> Option<VecDeque<Chunk>> {
+        if self.handoff.is_some() {
+            return None;
+        }
         let token = self.token(shared, shared.generation.load(Relaxed), shared.epoch.load(Relaxed))?;
         let candidate = self
             .candidate
@@ -236,19 +269,14 @@ impl Transition {
         shared.position_ms.store(prefix.front().map_or(0, |chunk| chunk.start_ms), Relaxed);
         shared.duration_ms.store(track.state.duration_ms.load(Relaxed), Relaxed);
         shared.buffered.store(track.state.buffered.load(Relaxed), Relaxed);
-        for flag in [&shared.ended, &shared.loading, &shared.buffering, &shared.failed] {
+        for flag in [&shared.loading, &shared.buffering, &shared.failed] {
             flag.store(false, Relaxed);
         }
         self.plan = None;
         shared.revision.fetch_add(1, Relaxed);
         self.committed = Some(token.index);
-        if let Some(decoder) = &self.decoder {
-            let _ = decoder.send(Cmd::Promote {
-                track: Box::new(track),
-                drained,
-                epoch,
-            });
-        }
+        self.handoff = Some(Handoff { track, drained, epoch });
+        shared.handed_off.store(true, Release);
         Some(prefix)
     }
 }
@@ -361,11 +389,6 @@ enum Cmd {
         epoch: u64,
     },
     Plan,
-    Promote {
-        track: Box<Track>,
-        drained: bool,
-        epoch: u64,
-    },
 }
 
 #[derive(Default)]
@@ -868,6 +891,8 @@ struct PcmSource {
     step: f32,
     shared: Arc<Shared>,
     wake: Wake,
+    #[cfg(test)]
+    before_end: Option<Hook>,
 }
 
 impl PcmSource {
@@ -891,6 +916,8 @@ impl PcmSource {
             step: 0.0,
             shared,
             wake,
+            #[cfg(test)]
+            before_end: None,
         };
         if let Some(carry) = carried {
             let epoch = source.shared.epoch.load(Relaxed);
@@ -911,7 +938,7 @@ impl PcmSource {
     }
 
     fn pull(&mut self) -> Option<Chunk> {
-        let chunks = self.chunks.lock().unwrap();
+        let chunks = self.chunks.try_lock().ok()?;
         while let Ok(chunk) = chunks.try_recv() {
             if chunk.epoch == self.shared.epoch.load(Relaxed) && (chunk.end || !chunk.samples.is_empty()) {
                 return Some(chunk);
@@ -995,7 +1022,11 @@ impl PcmSource {
                 }
                 self.starved = None;
                 self.shared.buffering.store(false, Relaxed);
-                self.shared.ended.store(true, Release);
+                #[cfg(test)]
+                if let Some(hook) = self.before_end.take() {
+                    hook();
+                }
+                self.shared.publish_end(chunk.epoch);
                 (self.wake)();
                 break;
             }
@@ -1158,6 +1189,7 @@ fn decode_loop(
     let mut recovery = Recovery::new();
     let mut near_end = false;
     let mut asked = None;
+    let mut awaiting_handoff = false;
     loop {
         if near_end && let Some(playing) = &track {
             let now = (epoch, shared.revision.load(Relaxed));
@@ -1165,6 +1197,7 @@ fn decode_loop(
                 asked = Some(now);
                 let requested = shared.transition.lock().unwrap().request(&shared, playing.generation, epoch);
                 if let Some((job, stale)) = requested {
+                    awaiting_handoff = true;
                     drop(stale);
                     let _ = jobs.send(job);
                 }
@@ -1189,7 +1222,8 @@ fn decode_loop(
             shared.buffered.store(playing.state.buffered.load(Relaxed), Relaxed);
         }
         let decoding = track.as_ref().is_some_and(|t| !t.finished);
-        let command = if pending.is_some() {
+        let may_be_promoted = awaiting_handoff && track.as_ref().is_some_and(|t| t.finished);
+        let command = if pending.is_some() || may_be_promoted {
             let wait = if shared.paused.load(Relaxed) { PAUSED_POLL } else { FULL_POLL };
             match commands.recv_timeout(wait) {
                 Ok(command) => Some(command),
@@ -1209,6 +1243,20 @@ fn decode_loop(
             }
         };
         let current = |generation: u64| shared.generation.load(Relaxed) == generation;
+        if shared.handed_off.swap(false, Acquire) {
+            let handoff = shared.transition.lock().unwrap().handoff.take();
+            if let Some(Handoff {
+                track: mut promoted,
+                drained,
+                epoch: started,
+            }) = handoff.filter(|handoff| current(handoff.track.generation))
+            {
+                recovery.reset();
+                promoted.finished = drained;
+                pending = drained.then(|| Chunk::end_of_track(started));
+                (track, resume, epoch, near_end, awaiting_handoff) = (Some(promoted), None, started, drained, false);
+            }
+        }
         let mut failed_seek = None;
         match command {
             Some(Cmd::Load {
@@ -1218,7 +1266,7 @@ fn decode_loop(
                 retry,
             }) if current(generation) => {
                 recovery.reset();
-                (track, pending, resume, epoch, near_end) = (None, None, None, started, false);
+                (track, pending, resume, epoch, near_end, awaiting_handoff) = (None, None, None, started, false, false);
                 spawn_open(video_id, generation, retry, &shared, &replies, &streams);
             }
             Some(Cmd::Reopen {
@@ -1226,11 +1274,10 @@ fn decode_loop(
                 generation,
                 retry,
             }) if current(generation) => {
-                (track, pending, near_end) = (None, None, false);
+                (track, pending, near_end, awaiting_handoff) = (None, None, false, false);
                 spawn_open(video_id, generation, retry, &shared, &replies, &streams);
             }
             Some(Cmd::Opened(mut opened)) if current(opened.generation) => {
-                shared.duration_ms.store(opened.state.duration_ms.load(Relaxed), Relaxed);
                 if let Some(ms) = resume.take()
                     && let Err(message) = opened.seek(ms)
                 {
@@ -1241,16 +1288,25 @@ fn decode_loop(
                         message,
                     });
                 } else {
+                    let published = shared.if_current(opened.generation, |_| {
+                        shared.duration_ms.store(opened.state.duration_ms.load(Relaxed), Relaxed);
+                        shared.loading.store(false, Relaxed);
+                    });
                     track = Some(opened);
-                    shared.loading.store(false, Relaxed);
-                    wake();
+                    if published.is_some() {
+                        wake();
+                    }
                 }
             }
             Some(Cmd::Failed { generation, message }) if current(generation) => {
-                shared.failed.store(true, Relaxed);
-                *shared.error.lock().unwrap() = Some(message);
-                shared.loading.store(false, Relaxed);
-                wake();
+                let published = shared.if_current(generation, |_| {
+                    shared.failed.store(true, Relaxed);
+                    *shared.error.lock().unwrap() = Some(message);
+                    shared.loading.store(false, Relaxed);
+                });
+                if published.is_some() {
+                    wake();
+                }
             }
             Some(Cmd::Seek { ms, epoch: flushed }) => {
                 (pending, epoch, near_end) = (None, flushed, false);
@@ -1268,23 +1324,12 @@ fn decode_loop(
                     None => resume = Some(ms),
                 }
             }
-            Some(Cmd::Promote {
-                track: mut promoted,
-                drained,
-                epoch: started,
-            }) if current(promoted.generation) => {
-                recovery.reset();
-                promoted.finished = drained;
-                pending = drained.then(|| Chunk::end_of_track(started));
-                (track, resume, epoch, near_end) = (Some(*promoted), None, started, drained);
-            }
             _ => {}
         }
         if let Some(failure) = failed_seek {
-            (track, pending, near_end) = (None, None, false);
-            let stale = shared.transition.lock().unwrap().discard();
-            drop(stale);
-            if current(failure.generation) {
+            (track, pending, near_end, awaiting_handoff) = (None, None, false, false);
+            let published = shared.if_current(failure.generation, |transition| {
+                let stale = transition.discard();
                 if recovery.begin(failure.ms) {
                     resume = Some(failure.ms);
                     shared.loading.store(true, Relaxed);
@@ -1298,6 +1343,9 @@ fn decode_loop(
                     *shared.error.lock().unwrap() = Some(format!("Could not jump to that position: {}", failure.message).into());
                     shared.loading.store(false, Relaxed);
                 }
+                stale
+            });
+            if published.is_some() {
                 wake();
             }
             continue;
@@ -1320,11 +1368,10 @@ fn decode_loop(
                 pending = Some(Chunk::end_of_track(epoch));
             }
             Err(message) => {
-                near_end = false;
-                if current(playing.generation) {
+                (near_end, awaiting_handoff) = (false, false);
+                let published = shared.if_current(playing.generation, |transition| {
+                    let stale = transition.discard();
                     streams.forget(&playing.video_id);
-                    let stale = shared.transition.lock().unwrap().discard();
-                    drop(stale);
                     let resume_ms = shared.position_ms.load(Relaxed);
                     if recovery.begin(resume_ms) {
                         epoch = bump_epoch(&shared.epoch, epoch);
@@ -1339,6 +1386,9 @@ fn decode_loop(
                         shared.failed.store(true, Relaxed);
                         *shared.error.lock().unwrap() = Some(message.into());
                     }
+                    stale
+                });
+                if published.is_some() {
                     wake();
                 }
                 track = None;
@@ -1563,7 +1613,6 @@ impl Player {
         let (commands, inbox) = mpsc::channel();
         let (pcm, chunks) = mpsc::sync_channel(QUEUED_CHUNKS);
         let (jobs, requested) = mpsc::channel();
-        shared.transition.lock().unwrap().decoder = Some(commands.clone());
         let preparer = (shared.clone(), streams.clone());
         std::thread::spawn(move || prepare_loop(requested, preparer.0, preparer.1));
         let worker = (commands.clone(), shared.clone(), streams.clone(), wake.clone());
@@ -1664,7 +1713,6 @@ impl Player {
         self.shared.position_ms.store(0, Relaxed);
         self.shared.duration_ms.store(0, Relaxed);
         self.shared.buffered.store(0, Relaxed);
-        self.shared.ended.store(false, Relaxed);
         self.shared.loading.store(true, Relaxed);
         self.shared.failed.store(false, Relaxed);
         self.shared.buffering.store(false, Relaxed);
@@ -1694,7 +1742,6 @@ impl Player {
         let stale = transition.discard();
         let epoch = self.shared.epoch.fetch_add(1, Relaxed) + 1;
         self.shared.position_ms.store(ms, Relaxed);
-        self.shared.ended.store(false, Relaxed);
         drop(transition);
         drop(stale);
         let _ = self.commands.send(Cmd::Seek { ms, epoch });
@@ -1717,6 +1764,10 @@ impl Player {
 
     pub fn paused(&self) -> bool {
         self.shared.paused.load(Relaxed)
+    }
+
+    pub fn wants_pause(&self) -> bool {
+        self.wanted_paused.load(Relaxed)
     }
 
     pub fn set_volume(&mut self, volume: f32) {
@@ -1773,7 +1824,7 @@ impl Player {
     #[cfg(test)]
     pub fn end_at(&self, position_ms: u64) {
         self.shared.position_ms.store(position_ms, Relaxed);
-        self.shared.ended.store(true, Release);
+        self.shared.publish_end(self.shared.epoch.load(Relaxed));
         (self.wake)();
     }
 
@@ -1787,7 +1838,7 @@ impl Player {
     }
 
     pub fn take_ended(&self) -> bool {
-        self.shared.ended.swap(false, AcqRel)
+        self.shared.take_end()
     }
 
     pub fn take_error(&self) -> Option<ytm::StreamError> {
@@ -2216,6 +2267,7 @@ mod tests {
         let player = player(&shelf, || {});
         let mut listener = Listener::of(&player);
         player.load(songs[0].0);
+        player.pretend_to_play();
         player.plan_next(Some((songs[1].0, 1)));
         listener.prepared();
         (player, listener, shelf)
@@ -2375,6 +2427,115 @@ mod tests {
         player.load("a");
         until("the candidate is dropped with the song", || shelf.live.load(Relaxed) == 1);
         assert!(!listener.has_candidate() && listener.planned().is_none());
+    }
+
+    mod allocations {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static COUNT: Cell<usize> = const { Cell::new(0) };
+        }
+
+        struct Counting;
+
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let _ = COUNT.try_with(|count| count.set(count.get() + 1));
+                unsafe { System.alloc(layout) }
+            }
+
+            unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(pointer, layout) }
+            }
+        }
+
+        #[global_allocator]
+        static ALLOCATOR: Counting = Counting;
+
+        pub fn on_this_thread() -> usize {
+            COUNT.get()
+        }
+    }
+
+    fn meeting_point() -> (Hook, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (arrived, arrival) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let hook = Box::new(move || {
+            arrived.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        (hook, arrival, release)
+    }
+
+    #[test]
+    fn an_end_heard_just_as_another_song_is_loaded_does_not_skip_it() {
+        let shelf = Shelf::with(&[("a", Song::ramp(1, 400)), ("b", Song::ramp(2, 400))]);
+        let player = player(&shelf, || {});
+        let mut listener = Listener::of(&player);
+        player.load("a");
+        listener.decoded();
+        let (hook, arrival, release) = meeting_point();
+        listener.source().before_end = Some(hook);
+        std::thread::scope(|scope| {
+            scope.spawn(|| listener.hear(LEAD + 800 + 1));
+            arrival.recv_timeout(Duration::from_secs(5)).unwrap();
+            player.load("b");
+            release.send(()).unwrap();
+        });
+        assert!(!player.take_ended());
+    }
+
+    #[test]
+    fn a_failure_of_the_song_before_never_marks_the_new_one_failed() {
+        let shelf = Shelf::with(&[("a", Song::ramp(1, 400)), ("b", Song::ramp(2, 400))]);
+        shelf.fail_once("a");
+        let player = player(&shelf, || {});
+        let mut listener = Listener::of(&player);
+        let (hook, arrival, release) = meeting_point();
+        *player.shared.before_publish.lock().unwrap() = Some(hook);
+        player.load("a");
+        arrival.recv_timeout(Duration::from_secs(5)).unwrap();
+        player.load("b");
+        release.send(()).unwrap();
+        listener.decoded();
+        assert!(!player.failed() && player.take_error().is_none());
+    }
+
+    #[test]
+    fn the_audio_callback_never_waits_for_the_chunk_queue() {
+        let shelf = Shelf::with(&[("a", Song::ramp(1, 400))]);
+        let player = player(&shelf, || {});
+        let mut listener = Listener::of(&player);
+        player.load("a");
+        listener.decoded();
+        let chunks = player.chunks.clone();
+        let held = chunks.lock().unwrap();
+        let (heard, hearing) = mpsc::channel();
+        let callback = std::thread::spawn(move || {
+            listener.hear(LEAD + 800 + LEAD);
+            let _ = heard.send(());
+        });
+        let answered = hearing.recv_timeout(Duration::from_millis(500));
+        drop(held);
+        callback.join().unwrap();
+        assert!(answered.is_ok(), "the callback waited for the queue");
+    }
+
+    #[test]
+    fn gapless_promoting_the_next_song_allocates_nothing_in_the_audio_callback() {
+        let (_player, mut listener, _shelf) = playing_first_of(&[("a", Song::ramp(1, 400)), ("b", Song::ramp(2, 1200))]);
+        let mut allocated = 0;
+        for _ in 0..LEAD + 800 {
+            if !listener.has_candidate() {
+                break;
+            }
+            let before = allocations::on_this_thread();
+            listener.source().next();
+            allocated = allocations::on_this_thread() - before;
+        }
+        assert_eq!(listener.committed(), Some(1));
+        assert_eq!(allocated, 0);
     }
 
     #[test]

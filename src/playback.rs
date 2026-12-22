@@ -120,6 +120,7 @@ pub struct Playback {
     unshuffled_at: Option<usize>,
     version: u64,
     sleep: Sleep,
+    awaiting_radio: bool,
     radio: fn(&Client, &str) -> Option<Vec<Item>>,
     yt: Arc<Client>,
     signals: Sender<Signal>,
@@ -175,6 +176,7 @@ impl Playback {
             unshuffled_at: None,
             version: 0,
             sleep: Sleep::Off,
+            awaiting_radio: false,
             radio: youtube_radio,
             yt,
             signals,
@@ -311,6 +313,11 @@ impl Playback {
     }
 
     fn settle(&mut self) {
+        self.awaiting_radio = false;
+        self.withdraw_candidate();
+    }
+
+    fn withdraw_candidate(&mut self) {
         if let Some(index) = self.player.withdraw_next() {
             self.adopt(index);
         }
@@ -333,7 +340,11 @@ impl Playback {
                 None
             };
             if let Some(next) = next {
+                let held = self.player.wants_pause();
                 self.play_index(next);
+                if held {
+                    self.player.set_paused(true);
+                }
                 self.backwards = backwards;
             } else {
                 self.player.set_paused(true);
@@ -370,6 +381,9 @@ impl Playback {
         }
         if !matches!(action, Action::Volume(_)) {
             self.stop_fade();
+        }
+        if matches!(action, Action::Toggle | Action::Pause(_) | Action::Seek(_)) {
+            self.awaiting_radio = false;
         }
         if matches!(action, Action::Toggle | Action::Next | Action::Previous | Action::Pause(false)) {
             self.unavailable.clear();
@@ -422,6 +436,7 @@ impl Playback {
     }
 
     pub fn play_index(&mut self, index: usize) {
+        self.awaiting_radio = false;
         if let Some(item) = self.commit_track(index) {
             self.player.load(&item.video_id);
         }
@@ -463,7 +478,8 @@ impl Playback {
         if seed != self.radio_seed {
             return;
         }
-        self.settle();
+        let ran_out = std::mem::take(&mut self.awaiting_radio);
+        self.withdraw_candidate();
         for item in items {
             if !self.queue.iter().any(|queued| queued.video_id == item.video_id) {
                 if !self.unshuffled.is_empty() {
@@ -473,6 +489,9 @@ impl Playback {
             }
         }
         self.edited();
+        if ran_out && let Some(next) = self.successor() {
+            self.play_index(next);
+        }
     }
 
     fn successor(&self) -> Option<usize> {
@@ -493,6 +512,7 @@ impl Playback {
         } else if automatic {
             self.player.seek(0);
             self.player.set_paused(true);
+            self.awaiting_radio = true;
         }
     }
 
@@ -572,7 +592,7 @@ impl Playback {
 
     pub fn extend(&mut self, fresh: impl IntoIterator<Item = Item>) {
         let fresh: Vec<Item> = fresh.into_iter().collect();
-        self.settle();
+        self.withdraw_candidate();
         if !self.unshuffled.is_empty() {
             self.unshuffled.extend(fresh.iter().cloned());
         }
@@ -830,6 +850,7 @@ mod tests {
         let mut playback = Playback::new(player, Arc::new(Client::new(String::new())), signals, &saved);
         playback.radio = no_radio;
         playback.play_index(current);
+        playback.player.pretend_to_play();
         Rig {
             playback,
             listener,
@@ -1120,6 +1141,58 @@ mod tests {
             let start = after.iter().position(|sample| *sample != 0.0).unwrap();
             assert_eq!(after[start..start + 8], ramp_of('b').samples()[..8], "{trouble}");
             assert!(!rig.playback.player.take_ended(), "{trouble}");
+        }
+    }
+
+    #[test]
+    fn the_end_of_song_sleep_stays_paused_when_the_next_song_is_unavailable() {
+        let mut rig = rig("abc", 0, Repeat::Off);
+        rig.listener.prepared();
+        rig.playback.set_sleep(SleepChoice::EndOfSong);
+        rig.shelf.fail_once("b");
+        rig.playback.player.end_at(400);
+        rig.playback.follow_player();
+        assert_eq!(playing(&rig.playback), "b");
+        let status = rig.playback.player.status();
+        until("the next song turns out to be unavailable", || status.failed());
+        rig.playback.follow_player();
+        assert_eq!(playing(&rig.playback), "c");
+        assert!(rig.playback.player.wants_pause());
+    }
+
+    #[test]
+    fn radio_arriving_after_the_last_song_ended_carries_on() {
+        let ended = || {
+            let mut rig = rig("a", 0, Repeat::Off);
+            rig.playback.player.end_at(400);
+            rig.playback.follow_player();
+            assert!(rig.playback.player.wants_pause());
+            rig
+        };
+        let mut carried = ended();
+        carried.playback.add_radio("a", songs("b"));
+        assert_eq!(playing(&carried.playback), "b");
+        assert!(!carried.playback.player.wants_pause());
+
+        type Intervention = fn(&mut Playback);
+        let interventions: [Intervention; 4] = [
+            |playback| playback.press(Action::Pause(true)),
+            |playback| playback.press(Action::Seek(0)),
+            |playback| playback.enqueue(song("c")),
+            |playback| {
+                playback.set_sleep(SleepChoice::Minutes(1));
+                let Sleep::After(at) = playback.sleep() else {
+                    panic!("expected a running timer")
+                };
+                playback.tick_sleep(at);
+            },
+        ];
+        for intervene in interventions {
+            let mut left = ended();
+            intervene(&mut left.playback);
+            left.playback.add_radio("a", songs("b"));
+            assert_eq!(playing(&left.playback), "a");
+            assert!(left.playback.player.wants_pause());
         }
     }
 
