@@ -308,7 +308,13 @@ impl Playback {
             self.unavailable.clear();
         }
         if self.player.take_ended() {
-            if matches!(self.sleep, Sleep::EndOfSong | Sleep::Fading(_)) {
+            if self.sleep == Sleep::EndOfSong {
+                match self.successor() {
+                    Some(next) => self.play_index(next),
+                    None => self.player.seek(0),
+                }
+                self.finish_sleep();
+            } else if matches!(self.sleep, Sleep::Fading(_)) {
                 self.player.seek(0);
                 self.finish_sleep();
             } else if self.repeat == Repeat::One {
@@ -420,6 +426,15 @@ impl Playback {
             }
         }
         self.edited();
+    }
+
+    fn successor(&self) -> Option<usize> {
+        let current = self.current?;
+        if current + 1 < self.queue.len() {
+            Some(current + 1)
+        } else {
+            (self.repeat == Repeat::All && self.queue.len() > 1).then_some(0)
+        }
     }
 
     fn next(&mut self, automatic: bool) {
@@ -1132,11 +1147,46 @@ mod tests {
         playback.follow_player();
         assert_eq!(playback.sleep(), Sleep::Off);
         assert!(playback.player.paused());
-        assert_eq!(playing(&playback), "a");
-        playback.play_index(0);
+        assert_eq!(playing(&playback), "b");
+        playback.set_sleep(SleepChoice::EndOfSong);
         playback.player.end_at(90_000);
         playback.follow_player();
-        assert_eq!(playing(&playback), "a");
+        assert_eq!(playing(&playback), "b");
+        assert_eq!(playback.sleep(), Sleep::Off);
+    }
+
+    #[test]
+    fn the_end_of_the_song_moves_to_the_next_song_paused() {
+        let saved = Saved {
+            queue: songs("abc"),
+            current: Some(0),
+            ..Saved::default()
+        };
+        let (mut playback, _inbox) = silent_playback(&saved);
+        playback.play_index(1);
+        playback.player.pretend_to_play();
+        playback.set_sleep(SleepChoice::EndOfSong);
+        playback.player.end_at(90_000);
+        playback.follow_player();
+        assert_eq!(playback.sleep(), Sleep::Off);
+        assert_eq!(playing(&playback), "c");
+        assert!(playback.player.paused());
+    }
+
+    #[test]
+    fn the_end_of_the_last_song_without_repeat_stays_on_it() {
+        let saved = Saved {
+            queue: songs("ab"),
+            current: Some(1),
+            ..Saved::default()
+        };
+        let (mut playback, _inbox) = silent_playback(&saved);
+        playback.play_index(1);
+        playback.set_sleep(SleepChoice::EndOfSong);
+        playback.player.end_at(90_000);
+        playback.follow_player();
+        assert_eq!(playing(&playback), "b");
+        assert!(playback.player.paused());
     }
 
     #[test]

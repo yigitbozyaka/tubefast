@@ -16,3 +16,5 @@
 - Fancy letters in artist names show up instead of empty boxes
 - Even volume turns loud songs down so every song plays at a similar level, and it can be switched off in Settings
 - A sleep timer in the player bar pauses the music after 15 to 60 minutes or at the end of the song, fading out softly
+- The sleep timer set to the end of the song now moves to the next song and waits there, ready to play
+- Tubefast opens faster because the sound output is prepared in the background
