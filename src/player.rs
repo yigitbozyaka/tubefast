@@ -39,6 +39,8 @@ const SELFTEST_PLAY_MS: u64 = 150 * 1000;
 const DEVICE_POLL: Duration = Duration::from_secs(2);
 const RELEASE_AFTER: Duration = Duration::from_secs(10);
 const LOAD_RETRIES: u32 = 3;
+const LOAD_TIMEOUT: Duration = Duration::from_secs(25);
+const AUDIO_IDLE: Duration = Duration::from_secs(4);
 const RAMP_MS: u32 = 20;
 const STALL_AFTER: Duration = Duration::from_millis(700);
 const RECOVERED_AFTER_MS: u64 = 5000;
@@ -287,6 +289,7 @@ impl Transition {
 
 struct StreamState {
     cancelled: AtomicBool,
+    playable: AtomicBool,
     buffered: AtomicU32,
     duration_ms: AtomicU64,
     renewed: AtomicU32,
@@ -297,6 +300,7 @@ impl StreamState {
     fn new(current: Gate) -> Arc<Self> {
         Arc::new(Self {
             cancelled: AtomicBool::new(false),
+            playable: AtomicBool::new(false),
             buffered: AtomicU32::new(0),
             duration_ms: AtomicU64::new(0),
             renewed: AtomicU32::new(0),
@@ -373,27 +377,25 @@ impl Chunk {
     }
 }
 
+struct FirstLoad {
+    video_id: String,
+    generation: u64,
+    deadline: Instant,
+    ready: AtomicBool,
+}
+
+impl FirstLoad {
+    fn expired(&self) -> bool {
+        !self.ready.load(Relaxed) && Instant::now() >= self.deadline
+    }
+}
+
 enum Cmd {
-    Load {
-        video_id: String,
-        generation: u64,
-        epoch: u64,
-        retry: u32,
-    },
-    Reopen {
-        video_id: String,
-        generation: u64,
-        retry: u32,
-    },
+    Load { load: Arc<FirstLoad>, epoch: u64 },
+    Reopen { video_id: String, generation: u64, retry: u32 },
     Opened(Track),
-    Failed {
-        generation: u64,
-        message: ytm::StreamError,
-    },
-    Seek {
-        ms: u64,
-        epoch: u64,
-    },
+    Failed { generation: u64, message: ytm::StreamError },
+    Seek { ms: u64, epoch: u64 },
     Plan,
 }
 
@@ -459,6 +461,14 @@ struct Fetch {
 }
 
 impl Fetch {
+    fn opening_agent(idle: Duration) -> ureq::Agent {
+        ureq::AgentBuilder::new()
+            .timeout_connect(idle)
+            .timeout_read(idle)
+            .timeout_write(idle)
+            .build()
+    }
+
     fn start(
         yt: &Arc<ytm::Client>,
         url: String,
@@ -481,7 +491,12 @@ impl Fetch {
         let worker = fetch.clone();
         std::thread::spawn(move || {
             let get = |url: &str, from: u64, to: u64| {
-                let request = yt.agent.get(&format!("{url}&range={from}-{to}"));
+                let agent = if worker.state.playable.load(Relaxed) {
+                    yt.agent.clone()
+                } else {
+                    Self::opening_agent(AUDIO_IDLE)
+                };
+                let request = agent.get(&format!("{url}&range={from}-{to}"));
                 match request.set("User-Agent", &yt.player_agent()).call() {
                     Ok(response) => Ok(response.into_reader()),
                     Err(error) => Err(refusal(error)),
@@ -550,26 +565,30 @@ impl Fetch {
         while let Some(from) = self.next_range() {
             let mut at = from;
             let to = (from + RANGE_BYTES).min(self.len) - 1;
-            match get(&url, from, to) {
-                Ok(mut body) => {
-                    while let Ok(read) = body.read(&mut block) {
-                        if read == 0 || !self.current() {
-                            break;
-                        }
-                        at += read as u64;
-                        self.state.buffered.store((at * 1000 / self.len) as u32, Relaxed);
-                        self.window.lock().unwrap().bytes.extend(&block[..read]);
-                        self.changed.notify_all();
+            let renew_link = match get(&url, from, to) {
+                Ok(mut body) => loop {
+                    let read = match body.read(&mut block) {
+                        Ok(0) => break at == from && !self.state.playable.load(Relaxed),
+                        Ok(read) => read,
+                        Err(_) => break at <= to && !self.state.playable.load(Relaxed),
+                    };
+                    if !self.current() {
+                        return true;
                     }
-                }
-                Err(Refusal::DeadLink) => match self.renewed(&mut renewals, &mut renew) {
-                    Some(fresh) => {
-                        url = fresh;
-                        continue;
-                    }
-                    None => return !self.current(),
+                    at += read as u64;
+                    self.state.buffered.store((at * 1000 / self.len) as u32, Relaxed);
+                    self.window.lock().unwrap().bytes.extend(&block[..read]);
+                    self.changed.notify_all();
                 },
-                Err(Refusal::Unreachable) => {}
+                Err(Refusal::DeadLink) => true,
+                Err(Refusal::Unreachable) => !self.state.playable.load(Relaxed),
+            };
+            if renew_link {
+                let Some(fresh) = self.renewed(&mut renewals, &mut renew) else {
+                    return !self.current();
+                };
+                url = fresh;
+                continue;
             }
             if at > from {
                 stalls = 0;
@@ -811,8 +830,12 @@ impl Track {
                     start_ms = target;
                 }
             }
+            if from >= samples.len() {
+                continue;
+            }
+            self.state.playable.store(true, Relaxed);
             return Ok(Some(Chunk {
-                samples: samples[from.min(samples.len())..].to_vec(),
+                samples: samples[from..].to_vec(),
                 start_ms,
                 epoch,
                 rate: spec.rate,
@@ -1231,12 +1254,20 @@ impl rodio::Source for PcmSource {
     }
 }
 
-fn spawn_open(video_id: String, generation: u64, retry: u32, shared: &Arc<Shared>, replies: &Sender<Cmd>, streams: &Arc<dyn Streams>) {
+fn spawn_open(
+    video_id: String,
+    generation: u64,
+    retry: u32,
+    load: Option<Arc<FirstLoad>>,
+    shared: &Arc<Shared>,
+    replies: &Sender<Cmd>,
+    streams: &Arc<dyn Streams>,
+) {
     let (replies, shared, streams) = (replies.clone(), shared.clone(), streams.clone());
     std::thread::spawn(move || {
         let gate: Gate = {
             let shared = shared.clone();
-            Arc::new(move || shared.generation.load(Relaxed) == generation)
+            Arc::new(move || shared.generation.load(Relaxed) == generation && !load.as_ref().is_some_and(|load| load.expired()))
         };
         let mut attempt = retry;
         let opened = loop {
@@ -1294,6 +1325,7 @@ fn decode_loop(
     let mut near_end = false;
     let mut asked = None;
     let mut awaiting_handoff = false;
+    let mut loading: Option<Arc<FirstLoad>> = None;
     loop {
         if near_end && let Some(playing) = &track {
             let now = (epoch, shared.revision.load(Relaxed));
@@ -1327,7 +1359,19 @@ fn decode_loop(
         }
         let decoding = track.as_ref().is_some_and(|t| !t.finished);
         let may_be_promoted = awaiting_handoff && track.as_ref().is_some_and(|t| t.finished);
-        let command = if pending.is_some() || may_be_promoted {
+        let command = if let Some(load) = &loading
+            && load.expired()
+        {
+            if shared.generation.load(Relaxed) == load.generation {
+                streams.forget(&load.video_id);
+            }
+            let generation = load.generation;
+            (track, resume, loading) = (None, None, None);
+            Some(Cmd::Failed {
+                generation,
+                message: "Loading this song timed out".to_owned().into(),
+            })
+        } else if pending.is_some() || may_be_promoted {
             let wait = if shared.paused.load(Relaxed) { PAUSED_POLL } else { FULL_POLL };
             match commands.recv_timeout(wait) {
                 Ok(command) => Some(command),
@@ -1340,13 +1384,19 @@ fn decode_loop(
                 Err(TryRecvError::Empty) => None,
                 Err(TryRecvError::Disconnected) => return,
             }
+        } else if let Some(load) = &loading {
+            match commands.recv_timeout(load.deadline.saturating_duration_since(Instant::now())) {
+                Ok(command) => Some(command),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
         } else {
             match commands.recv() {
                 Ok(command) => Some(command),
                 Err(_) => return,
             }
         };
-        let current = |generation: u64| shared.generation.load(Relaxed) == generation;
+        let current = |generation: u64| shared.generation.load(Relaxed) == generation && !shared.failed.load(Relaxed);
         if shared.handed_off.swap(false, Acquire) {
             let handoff = shared.transition.lock().unwrap().handoff.take();
             if let Some(Handoff {
@@ -1363,15 +1413,19 @@ fn decode_loop(
         }
         let mut failed_seek = None;
         match command {
-            Some(Cmd::Load {
-                video_id,
-                generation,
-                epoch: started,
-                retry,
-            }) if current(generation) => {
+            Some(Cmd::Load { load, epoch: started }) if current(load.generation) => {
                 recovery.reset();
                 (track, pending, resume, epoch, near_end, awaiting_handoff) = (None, None, None, started, false, false);
-                spawn_open(video_id, generation, retry, &shared, &replies, &streams);
+                spawn_open(
+                    load.video_id.clone(),
+                    load.generation,
+                    0,
+                    Some(load.clone()),
+                    &shared,
+                    &replies,
+                    &streams,
+                );
+                loading = Some(load);
             }
             Some(Cmd::Reopen {
                 video_id,
@@ -1379,7 +1433,7 @@ fn decode_loop(
                 retry,
             }) if current(generation) => {
                 (track, pending, near_end, awaiting_handoff) = (None, None, false, false);
-                spawn_open(video_id, generation, retry, &shared, &replies, &streams);
+                spawn_open(video_id, generation, retry, loading.clone(), &shared, &replies, &streams);
             }
             Some(Cmd::Opened(mut opened)) if current(opened.generation) => {
                 if let Some(ms) = resume.take()
@@ -1394,7 +1448,9 @@ fn decode_loop(
                 } else {
                     let published = shared.if_current(opened.generation, |_| {
                         shared.duration_ms.store(opened.state.duration_ms.load(Relaxed), Relaxed);
-                        shared.loading.store(false, Relaxed);
+                        if loading.is_none() {
+                            shared.loading.store(false, Relaxed);
+                        }
                     });
                     track = Some(opened);
                     if published.is_some() {
@@ -1403,6 +1459,7 @@ fn decode_loop(
                 }
             }
             Some(Cmd::Failed { generation, message }) if current(generation) => {
+                loading = None;
                 let published = shared.if_current(generation, |_| {
                     shared.failed.store(true, Relaxed);
                     *shared.error.lock().unwrap() = Some(message);
@@ -1430,6 +1487,9 @@ fn decode_loop(
             }
             _ => {}
         }
+        if loading.as_ref().is_some_and(|load| load.expired()) {
+            continue;
+        }
         if let Some(failure) = failed_seek {
             (track, pending, near_end, awaiting_handoff) = (None, None, false, false);
             let published = shared.if_current(failure.generation, |transition| {
@@ -1443,6 +1503,7 @@ fn decode_loop(
                         retry: 0,
                     });
                 } else {
+                    loading = None;
                     shared.failed.store(true, Relaxed);
                     *shared.error.lock().unwrap() = Some(format!("Could not jump to that position: {}", failure.message).into());
                     shared.loading.store(false, Relaxed);
@@ -1460,13 +1521,34 @@ fn decode_loop(
         let Some(playing) = track.as_mut().filter(|t| !t.finished) else {
             continue;
         };
-        match playing.next_chunk(epoch) {
+        let decoded = playing.next_chunk(epoch);
+        if loading.as_ref().is_some_and(|load| load.expired()) {
+            continue;
+        }
+        match decoded {
             Ok(Some(chunk)) => {
+                if let Some(load) = loading.take() {
+                    load.ready.store(true, Relaxed);
+                    if shared
+                        .if_current(load.generation, |_| shared.loading.store(false, Relaxed))
+                        .is_some()
+                    {
+                        wake();
+                    }
+                }
                 recovery.played(chunk.start_ms);
                 near_end = playing.state.duration_ms.load(Relaxed).saturating_sub(chunk.start_ms) <= PREPARE_AHEAD_MS;
                 pending = Some(chunk);
             }
             Ok(None) => {
+                if let Some(load) = loading.take() {
+                    let _ = replies.send(Cmd::Failed {
+                        generation: load.generation,
+                        message: "Could not load this song".to_owned().into(),
+                    });
+                    track = None;
+                    continue;
+                }
                 playing.finished = true;
                 near_end = true;
                 pending = Some(Chunk::end_of_track(epoch));
@@ -1487,6 +1569,8 @@ fn decode_loop(
                             retry: 1,
                         });
                     } else {
+                        loading = None;
+                        shared.loading.store(false, Relaxed);
                         shared.failed.store(true, Relaxed);
                         *shared.error.lock().unwrap() = Some(message.into());
                     }
@@ -1809,6 +1893,10 @@ impl Player {
     }
 
     pub fn load(&self, video_id: &str) {
+        self.load_until(video_id, Instant::now() + LOAD_TIMEOUT);
+    }
+
+    fn load_until(&self, video_id: &str, deadline: Instant) {
         let mut transition = self.shared.transition.lock().unwrap();
         let stale = transition.replace_plan(&self.shared, None);
         transition.committed = None;
@@ -1824,10 +1912,13 @@ impl Player {
         drop(transition);
         drop(stale);
         let _ = self.commands.send(Cmd::Load {
-            video_id: video_id.to_owned(),
-            generation,
+            load: Arc::new(FirstLoad {
+                video_id: video_id.to_owned(),
+                generation,
+                deadline,
+                ready: AtomicBool::new(false),
+            }),
             epoch,
-            retry: 0,
         });
         self.set_paused(false);
     }
@@ -2598,6 +2689,21 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_open_times_out_without_skipping_and_play_can_retry() {
+        let shelf = Shelf::with(&[("a", Song::ramp(1, 400))]);
+        shelf.hold("a");
+        let player = player(&shelf, || {});
+        player.load_until("a", Instant::now() + Duration::from_millis(100));
+        until("the first load expires", || player.failed() && !player.loading());
+        let error = player.take_error().unwrap();
+        assert!(!error.unavailable && error.message.contains("timed out"));
+        shelf.release("a");
+        player.load("a");
+        Listener::of(&player).decoded();
+        assert!(!player.failed() && !player.loading());
+    }
+
+    #[test]
     fn a_failure_of_the_song_before_never_marks_the_new_one_failed() {
         let shelf = Shelf::with(&[("a", Song::ramp(1, 400)), ("b", Song::ramp(2, 400))]);
         shelf.fail_once("a");
@@ -2825,6 +2931,56 @@ mod tests {
 
     fn served(bytes: &[u8], from: u64, to: u64) -> Result<io::Cursor<Vec<u8>>, Refusal> {
         Ok(io::Cursor::new(bytes[from as usize..=to as usize].to_vec()))
+    }
+
+    #[test]
+    fn a_silent_audio_server_is_replaced_and_a_slow_response_can_keep_progressing() {
+        use std::io::{BufRead, BufReader, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let respond = |path: &str| {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut lines = BufReader::new(&socket).lines().map(Result::unwrap);
+                assert_eq!(lines.next().unwrap(), format!("GET /{path} HTTP/1.1"));
+                assert!(lines.any(|line| line.is_empty()));
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n").unwrap();
+                socket
+            };
+            let _silent = respond("old");
+            let mut slow = respond("fresh");
+            for byte in b"abcdefgh" {
+                slow.write_all(&[*byte]).unwrap();
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let fetch = idle_fetch(b"", 8, StreamState::new(Arc::new(|| true)));
+        let get = |path: &str, _, _| {
+            Fetch::opening_agent(Duration::from_millis(125))
+                .get(&format!("{url}/{path}"))
+                .call()
+                .map(|response| response.into_reader())
+                .map_err(refusal)
+        };
+        assert!(fetch.download("old".to_owned(), get, || Some("fresh".to_owned()), Renewals::new(NO_BACKOFF)));
+        worker.join().unwrap();
+        assert_eq!(fetch.state.renewed.load(Relaxed), 1);
+        assert!(fetch.window.lock().unwrap().bytes.iter().eq(b"abcdefgh"));
+    }
+
+    #[test]
+    fn empty_or_unreachable_first_ranges_need_a_new_link() {
+        for unreachable in [false, true] {
+            let fetch = idle_fetch(b"", 4, StreamState::new(Arc::new(|| true)));
+            let get = |url: &str, from, to| match url {
+                "old" if unreachable => Err(Refusal::Unreachable),
+                "old" => Ok(io::Cursor::new(Vec::new())),
+                "fresh" => served(b"song", from, to),
+                _ => unreachable!(),
+            };
+            assert!(fetch.download("old".to_owned(), get, || Some("fresh".to_owned()), Renewals::new(NO_BACKOFF)));
+            assert_eq!(fetch.state.renewed.load(Relaxed), 1);
+        }
     }
 
     #[test]
