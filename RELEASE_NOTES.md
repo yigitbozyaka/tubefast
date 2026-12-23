@@ -2,3 +2,4 @@
 - A calmer sidebar and a richer player bar, with a clear mark on the control you reach by keyboard
 - Paste a YouTube or YouTube Music link into search and press Enter to open that song, album, playlist or artist
 - On a Mac, Tubefast now needs about a third less memory
+- Songs no longer get stuck when one YouTube server stops responding
