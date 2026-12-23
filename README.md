@@ -48,6 +48,7 @@ Numbers are from the release build on Windows 11. Memory is the working set a fe
 | | |
 |---|---|
 | **Search and browse** | Results appear as you type. Artist, album and playlist pages, with back and forward history. On an artist page, **Show all** loads the full list of top songs, albums and singles and EPs. |
+| **Open YouTube links** | Paste a YouTube or YouTube Music link into search and press `Enter` to open that song, album, playlist or artist. |
 | **A queue that keeps going** | Play an album or a single song. When the queue runs out, a radio based on the last track continues it. Shuffle and repeat included. |
 | **A queue you cannot lose** | Close the app and the queue, the track and the position are still there next time. Replace a queue you built by accident and **Undo** brings it back. Drag a row to reorder what plays next. The now playing panel on the right can be hidden with the button in its top corner and widened or narrowed by dragging its left edge. |
 | **No gaps between songs** | The next song is prepared before the current one ends, so live albums and mixes play straight through. |
@@ -178,7 +179,7 @@ On Linux, install the ALSA headers first (`sudo apt install libasound2-dev` on D
 
 - **Data** comes from the same internal API the YouTube Music website uses. Responses are parsed while streaming and the parts Tubefast never shows are skipped before they are allocated.
 - **Audio** is fetched progressively, decoded with [Symphonia](https://github.com/pdeljanov/Symphonia) on its own thread and handed to [rodio](https://github.com/RustAudio/rodio). The interface never waits for the network. Tracks longer than about eight minutes keep a sliding 8 MB window in memory instead of the whole file, so an hour-long mix costs the same as a song.
-- **The interface** is immediate-mode egui on OpenGL. It repaints only when something changes, so an idle window uses no CPU.
+- **The interface** is immediate-mode egui, drawn with Metal on macOS and OpenGL on Windows and Linux. It repaints only when something changes, so an idle window uses no CPU.
 
 ## Good to know
 
