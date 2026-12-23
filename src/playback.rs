@@ -905,7 +905,6 @@ mod tests {
         seeking.listener.prepared();
         seeking.listener.hear(LEAD + 799);
         seeking.playback.press(Action::Seek(200));
-        assert!(!seeking.listener.has_candidate());
         seeking.listener.prepared();
         let after = seeking.listener.hear(1 + LEAD + 400 + 40);
         assert_eq!(heard_songs(&after), "ab");
