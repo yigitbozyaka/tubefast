@@ -646,6 +646,11 @@ impl Client {
         Ok(page)
     }
 
+    pub fn song(&self, video_id: &str) -> Result<Page, String> {
+        let body = json!({ "videoId": video_id, "isAudioOnly": true });
+        linked_song(&self.music("next", body, &[])?, video_id).ok_or_else(|| "YouTube has no song at this link".to_owned())
+    }
+
     pub fn radio(&self, video_id: &str) -> Result<Vec<Item>, String> {
         let body = json!({
             "videoId": video_id,
@@ -1212,6 +1217,20 @@ fn normalize_library_items(page: Page, source: LibrarySource) -> Vec<Item> {
             item
         })
         .collect()
+}
+
+fn linked_song(response: &Value, video_id: &str) -> Option<Page> {
+    let song = parse_page(response).songs().into_iter().find(|song| song.video_id == video_id)?;
+    Some(Page {
+        sections: vec![Section {
+            title: "From your link".to_owned(),
+            layout: Layout::Tracks,
+            items: vec![song],
+            all: None,
+            brief: None,
+        }],
+        ..Page::default()
+    })
 }
 
 pub fn parse_page(response: &Value) -> Page {
@@ -1996,6 +2015,17 @@ mod tests {
         let response = Lean.deserialize(&mut serde_json::Deserializer::from_str(watch)).unwrap();
         let queued: Vec<String> = parse_page(&response).songs().into_iter().map(|song| song.video_id).collect();
         assert_eq!(queued, ["song"]);
+    }
+
+    #[test]
+    fn a_linked_song_is_only_the_one_the_link_names() {
+        let panel = |id: &str| json!({ "playlistPanelVideoRenderer": { "title": { "runs": [{ "text": id }] }, "videoId": id } });
+        let response = json!({ "contents": [panel("other"), panel("linked"), panel("next")] });
+        let page = linked_song(&response, "linked").unwrap();
+        let ids: Vec<String> = page.songs().into_iter().map(|song| song.video_id).collect();
+        assert_eq!(ids, ["linked"]);
+        assert!(!page.partial && page.header.is_none());
+        assert!(linked_song(&response, "missing").is_none());
     }
 
     #[test]

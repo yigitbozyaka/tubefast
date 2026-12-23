@@ -7,6 +7,7 @@ use crate::library::{
     self, Catalog, DropTarget, ItemKind, LibrarySort, LibraryTab, LibraryView, SidebarLayout, SidebarMode, SidebarSlot,
     usable_sidebar_width,
 };
+use crate::links::{self, Link};
 use crate::media::Media;
 use crate::playback::{self, Playback, Replaced, Signal, Sleep, SleepChoice};
 use crate::player::{Player, Status};
@@ -241,9 +242,25 @@ impl Saved {
     }
 }
 
+fn submitted(route: Route) -> Route {
+    let Route::Search(text) = &route else { return route };
+    match links::parse(text) {
+        Some(Link::Song(id)) => Route::Search(links::song_url(&id)),
+        Some(Link::Page(id)) => Route::Browse(id),
+        None => route,
+    }
+}
+
+fn find(yt: &Client, query: &str) -> Result<Page, String> {
+    match links::parse(query) {
+        Some(Link::Song(id)) => yt.song(&id),
+        _ => yt.search(query),
+    }
+}
+
 fn share_link(item: &Item) -> String {
     if item.is_song() {
-        return format!("https://music.youtube.com/watch?v={}", item.video_id);
+        return links::song_url(&item.video_id);
     }
     if !item.browse_id.is_empty() {
         return format!("https://music.youtube.com/browse/{}", item.browse_id);
@@ -491,6 +508,8 @@ impl App {
         #[cfg(feature = "capture")]
         crate::phase("creation callback");
         ui::install(&cc.egui_ctx);
+        #[cfg(target_os = "macos")]
+        cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Transparent(false));
         #[cfg(feature = "capture")]
         crate::phase("ui::install done");
         cc.egui_ctx.options_mut(|options| options.zoom_with_keyboard = false);
@@ -1100,7 +1119,7 @@ impl App {
             };
             let result = match &route {
                 Route::Home => yt.home(&seeds, &emit).map(|()| Page::default()),
-                Route::Search(query) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| yt.search(query)))
+                Route::Search(query) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| find(&yt, query)))
                     .unwrap_or_else(|_| Err("The search stopped unexpectedly.".to_owned())),
                 Route::Browse(id) => yt.browse(id, &|page| {
                     let _ = sender.send(Event::Page(route.clone(), ticket, Ok(Box::new(page.clone()))));
@@ -1364,7 +1383,7 @@ impl App {
                 Typing::Search => {
                     self.typed = None;
                     let query = self.query.trim().to_owned();
-                    if !query.is_empty() {
+                    if !query.is_empty() && links::parse(&query).is_none() {
                         self.go(Route::Search(query));
                     }
                 }
@@ -1559,7 +1578,7 @@ impl App {
         match action {
             Action::Go(route) => {
                 self.expanded = false;
-                self.go(route);
+                self.go(submitted(route));
             }
             Action::Back if self.expanded => self.expanded = false,
             Action::Back if self.at > 0 => self.step(self.at - 1),
@@ -2483,6 +2502,77 @@ mod tests {
         app.deliver(Event::Part(ticket, FIRST_PUBLIC_ORDER, vec![shelf(title)]));
         app.deliver(Event::Page(Route::Home, ticket, Ok(Box::default())));
         app.saver.drain();
+    }
+
+    fn settle_typing(app: &mut App, text: &str) {
+        app.query = text.into();
+        app.typed = Instant::now().checked_sub(SEARCH_DEBOUNCE);
+        assert!(app.typed.is_some());
+        let playback = app.playback.clone();
+        app.drain(&mut playback.lock().unwrap());
+    }
+
+    #[test]
+    fn shared_links_open_what_they_were_copied_from() {
+        let song = Item {
+            video_id: "dQw4w9WgXcQ".into(),
+            ..Item::default()
+        };
+        let link = share_link(&song);
+        assert_eq!(submitted(Route::Search(link.clone())), Route::Search(link));
+        assert_eq!(
+            submitted(Route::Search("https://youtu.be/dQw4w9WgXcQ?si=x".into())),
+            Route::Search(share_link(&song))
+        );
+        for id in ["VLPLabc", "MPREb_abc123", "UCuAXFkgsw1L7xaCfnd5JJOw"] {
+            let page = Item {
+                browse_id: id.into(),
+                ..Item::default()
+            };
+            assert_eq!(submitted(Route::Search(share_link(&page))), Route::Browse(id.into()));
+        }
+        let artist = Item {
+            artist_id: "UCuAXFkgsw1L7xaCfnd5JJOw".into(),
+            ..Item::default()
+        };
+        assert_eq!(
+            submitted(Route::Search(share_link(&artist))),
+            Route::Browse(artist.artist_id.clone())
+        );
+        assert_eq!(submitted(Route::Search("daft punk".into())), Route::Search("daft punk".into()));
+    }
+
+    #[test]
+    fn a_pasted_link_waits_for_enter() {
+        let mut app = App::offline(Saved::default(), None);
+        settle_typing(&mut app, "https://music.youtube.com/playlist?list=PLabc");
+        assert!(app.typed.is_none());
+        assert!(*app.route() == Route::Home);
+
+        app.act(Action::Go(Route::Search(app.query.clone())));
+        assert!(*app.route() == Route::Browse("VLPLabc".into()));
+
+        settle_typing(&mut app, "daft punk");
+        assert!(*app.route() == Route::Search("daft punk".into()));
+    }
+
+    #[test]
+    fn a_linked_song_that_arrives_late_neither_plays_nor_takes_over() {
+        let mut app = App::offline(Saved::default(), None);
+        app.act(Action::Go(Route::Search("https://youtu.be/dQw4w9WgXcQ".into())));
+        let linked = app.route().clone();
+        let ticket = app.ledger.current(&linked).unwrap();
+        app.act(Action::Go(Route::Liked));
+
+        let page = Page {
+            sections: vec![shelf("From your link")],
+            ..Page::default()
+        };
+        app.deliver(Event::Page(linked.clone(), ticket, Ok(Box::new(page))));
+
+        assert!(*app.route() == Route::Liked);
+        assert!(app.now_playing().is_none());
+        assert!(matches!(app.pages.get(&linked), Some(Load::Ready(_))));
     }
 
     #[test]

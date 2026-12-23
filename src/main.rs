@@ -7,7 +7,10 @@ mod cache;
 mod discord;
 mod hotkeys;
 mod library;
+mod links;
 mod media;
+#[cfg(target_os = "macos")]
+mod memory;
 mod opus;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod overlay_wayland;
@@ -29,6 +32,10 @@ use eframe::egui;
 use std::io::Write;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(all(target_os = "macos", not(test)))]
+#[global_allocator]
+static ALLOCATOR: memory::ReturnsLargeBlocks = memory::ReturnsLargeBlocks;
 
 pub const APP_NAME: &str = "Tubefast";
 pub const VERSION: &str = env!("TUBEFAST_VERSION");
@@ -138,12 +145,23 @@ fn main() -> eframe::Result {
     run_window(query, autoplay, updated)
 }
 
+#[cfg(target_os = "macos")]
+fn drawing_options(renderer: eframe::Renderer) -> eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
+        renderer,
+        ..native_options()
+    };
+    options.wgpu_options.desired_maximum_frame_latency = Some(1);
+    options
+}
+
 fn native_options() -> eframe::NativeOptions {
     let viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
         .with_app_id(app_id())
         .with_inner_size(app::WINDOW_SIZE)
         .with_min_inner_size(app::WINDOW_MIN)
+        .with_transparent(cfg!(target_os = "macos"))
         .with_icon(ui::app_icon());
     eframe::NativeOptions {
         viewport,
@@ -151,7 +169,27 @@ fn native_options() -> eframe::NativeOptions {
     }
 }
 
-#[cfg(not(all(unix, not(target_os = "macos"))))]
+#[cfg(target_os = "macos")]
+fn run_window(query: Option<String>, autoplay: bool, updated: bool) -> eframe::Result {
+    let started = std::rc::Rc::new(std::cell::Cell::new(false));
+    let open = |renderer| {
+        let (query, started) = (query.clone(), started.clone());
+        eframe::run_native(
+            APP_NAME,
+            drawing_options(renderer),
+            Box::new(move |cc| {
+                started.set(true);
+                Ok(Box::new(app::App::new(cc, query, autoplay, updated)))
+            }),
+        )
+    };
+    match open(eframe::Renderer::Wgpu) {
+        Err(eframe::Error::Wgpu(_)) if !started.get() => open(eframe::Renderer::Glow),
+        opened => opened,
+    }
+}
+
+#[cfg(windows)]
 fn run_window(query: Option<String>, autoplay: bool, updated: bool) -> eframe::Result {
     eframe::run_native(
         APP_NAME,
