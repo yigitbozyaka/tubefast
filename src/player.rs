@@ -41,6 +41,7 @@ const RELEASE_AFTER: Duration = Duration::from_secs(10);
 const LOAD_RETRIES: u32 = 3;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(25);
 const AUDIO_IDLE: Duration = Duration::from_secs(4);
+const HOST_RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
 const RAMP_MS: u32 = 20;
 const STALL_AFTER: Duration = Duration::from_millis(700);
 const RECOVERED_AFTER_MS: u64 = 5000;
@@ -55,7 +56,14 @@ fn retry_delay(retry: u32) -> Option<Duration> {
 type Wake = Arc<dyn Fn() + Send + Sync>;
 type Gate = Arc<dyn Fn() -> bool + Send + Sync>;
 type Chunks = Arc<Mutex<Receiver<Chunk>>>;
-type Urls = Arc<Mutex<HashMap<String, (Instant, ytm::Stream)>>>;
+type FailedHosts = Arc<Mutex<HashMap<String, Instant>>>;
+
+#[derive(Clone, Default)]
+struct Urls {
+    streams: Arc<Mutex<HashMap<String, (Instant, ytm::Stream)>>>,
+    failed_hosts: FailedHosts,
+}
+
 #[cfg(test)]
 type Hook = Box<dyn FnOnce() + Send>;
 
@@ -452,7 +460,75 @@ fn same_audio(stream: &ytm::Stream, itag: u64, len: u64) -> Option<&ytm::Stream>
         .find(|fresh| fresh.itag == itag && fresh.len == len)
 }
 
+fn alternate_audio_url(url: &str) -> Option<(String, String)> {
+    let request = ureq::get(url).request_url().ok()?;
+    let mut alternate = request.as_url().clone();
+    let primary = alternate.host_str()?.to_owned();
+    if alternate.scheme() != "https" || !primary.ends_with(".googlevideo.com") {
+        return None;
+    }
+    let query = request.query_pairs();
+    let parameter = |name| query.iter().find_map(|&(key, value)| (key == name).then_some(value));
+    let fvip = parameter("fvip")?;
+    let mut hosts = parameter("mn")?.split(',');
+    let (first, second) = (hosts.next()?, hosts.next()?);
+    let valid =
+        |name: &str| name.starts_with("sn-") && !name.ends_with('-') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if !valid(first) || !valid(second) || fvip.is_empty() || !fvip.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let label = format!("rr{fvip}---{second}");
+    let host = format!("{label}.googlevideo.com");
+    if label.len() > 63 || host == primary {
+        return None;
+    }
+    alternate.set_host(Some(&host)).ok()?;
+    Some((primary, alternate.into()))
+}
+
+struct AudioRoute {
+    primary: String,
+    alternate: Option<(String, String)>,
+    use_alternate: bool,
+}
+
+impl AudioRoute {
+    fn new(primary: String, failed_hosts: &FailedHosts) -> Self {
+        let alternate = alternate_audio_url(&primary);
+        let use_alternate = alternate.as_ref().is_some_and(|(host, _)| {
+            let mut failed = failed_hosts.lock().unwrap();
+            failed.retain(|_, at| at.elapsed() < HOST_RETRY_AFTER);
+            failed.contains_key(host)
+        });
+        Self {
+            primary,
+            alternate,
+            use_alternate,
+        }
+    }
+
+    fn url(&self) -> &str {
+        match &self.alternate {
+            Some((_, url)) if self.use_alternate => url,
+            _ => &self.primary,
+        }
+    }
+
+    fn switch(&mut self, failed_hosts: &FailedHosts) -> bool {
+        let Some((host, _)) = &self.alternate else { return false };
+        let mut failed = failed_hosts.lock().unwrap();
+        if self.use_alternate {
+            failed.remove(host);
+        } else {
+            failed.insert(host.clone(), Instant::now());
+        }
+        self.use_alternate = !self.use_alternate;
+        true
+    }
+}
+
 struct Fetch {
+    failed_hosts: FailedHosts,
     window: Mutex<Window>,
     changed: Condvar,
     len: u64,
@@ -461,7 +537,7 @@ struct Fetch {
 }
 
 impl Fetch {
-    fn opening_agent(idle: Duration) -> ureq::Agent {
+    fn audio_agent(idle: Duration) -> ureq::Agent {
         ureq::AgentBuilder::new()
             .timeout_connect(idle)
             .timeout_read(idle)
@@ -472,6 +548,7 @@ impl Fetch {
     fn start(
         yt: &Arc<ytm::Client>,
         url: String,
+        failed_hosts: FailedHosts,
         len: u64,
         state: Arc<StreamState>,
         renew: impl FnMut() -> Option<String> + Send + 'static,
@@ -482,6 +559,7 @@ impl Fetch {
             ..Window::default()
         };
         let fetch = Arc::new(Fetch {
+            failed_hosts,
             window: Mutex::new(window),
             changed: Condvar::new(),
             len,
@@ -490,12 +568,8 @@ impl Fetch {
         });
         let worker = fetch.clone();
         std::thread::spawn(move || {
+            let agent = Self::audio_agent(AUDIO_IDLE);
             let get = |url: &str, from: u64, to: u64| {
-                let agent = if worker.state.playable.load(Relaxed) {
-                    yt.agent.clone()
-                } else {
-                    Self::opening_agent(AUDIO_IDLE)
-                };
                 let request = agent.get(&format!("{url}&range={from}-{to}"));
                 match request.set("User-Agent", &yt.player_agent()).call() {
                     Ok(response) => Ok(response.into_reader()),
@@ -555,22 +629,24 @@ impl Fetch {
 
     fn download<Body: Read>(
         &self,
-        mut url: String,
+        url: String,
         mut get: impl FnMut(&str, u64, u64) -> Result<Body, Refusal>,
         mut renew: impl FnMut() -> Option<String>,
         mut renewals: Renewals,
     ) -> bool {
+        let mut route = AudioRoute::new(url, &self.failed_hosts);
+        let mut switched = false;
         let mut stalls = 0;
         let mut block = [0u8; 16 * 1024];
         while let Some(from) = self.next_range() {
             let mut at = from;
             let to = (from + RANGE_BYTES).min(self.len) - 1;
-            let renew_link = match get(&url, from, to) {
+            let failure = match get(route.url(), from, to) {
                 Ok(mut body) => loop {
                     let read = match body.read(&mut block) {
-                        Ok(0) => break at == from && !self.state.playable.load(Relaxed),
+                        Ok(0) => break (at == from).then_some(Refusal::Unreachable),
                         Ok(read) => read,
-                        Err(_) => break at <= to && !self.state.playable.load(Relaxed),
+                        Err(_) => break (at <= to).then_some(Refusal::Unreachable),
                     };
                     if !self.current() {
                         return true;
@@ -580,18 +656,25 @@ impl Fetch {
                     self.window.lock().unwrap().bytes.extend(&block[..read]);
                     self.changed.notify_all();
                 },
-                Err(Refusal::DeadLink) => true,
-                Err(Refusal::Unreachable) => !self.state.playable.load(Relaxed),
+                Err(error) => Some(error),
             };
-            if renew_link {
+            if at > from {
+                stalls = 0;
+                switched = false;
+            }
+            if failure == Some(Refusal::Unreachable) && !switched && route.switch(&self.failed_hosts) {
+                switched = true;
+                continue;
+            }
+            switched = false;
+            if failure == Some(Refusal::DeadLink) || (failure.is_some() && !self.state.playable.load(Relaxed)) {
                 let Some(fresh) = self.renewed(&mut renewals, &mut renew) else {
                     return !self.current();
                 };
-                url = fresh;
+                route = AudioRoute::new(fresh, &self.failed_hosts);
                 continue;
             }
             if at > from {
-                stalls = 0;
                 continue;
             }
             stalls += 1;
@@ -746,15 +829,15 @@ impl Track {
             let (yt, urls, video_id, state) = (yt.clone(), urls.clone(), video_id.to_owned(), state.clone());
             move || {
                 yt.retire_visitor(&visitor);
-                urls.lock().unwrap().remove(&video_id);
+                urls.streams.lock().unwrap().remove(&video_id);
                 let fresh = resolve_if(&yt, &urls, &video_id, &|| state.live()).ok()??;
                 visitor.clone_from(&fresh.visitor);
                 same_audio(&fresh, itag, len).map(|fresh| fresh.url.clone())
             }
         };
-        let fetch = Fetch::start(yt, url, len, state.clone(), renew);
+        let fetch = Fetch::start(yt, url, urls.failed_hosts.clone(), len, state.clone(), renew);
         let reader = Reader {
-            fetch,
+            fetch: fetch.clone(),
             at: 0,
             seekable: seekable.clone(),
         };
@@ -763,7 +846,13 @@ impl Track {
         hint.with_extension(if opus { "webm" } else { "m4a" });
         let format = symphonia::default::get_probe()
             .format(&hint, source, &FormatOptions::default(), &MetadataOptions::default())
-            .map_err(|e| e.to_string())?
+            .map_err(|error| {
+                if fetch.failed.load(Relaxed) && fetch.window.lock().unwrap().end() == 0 {
+                    "Could not load audio from YouTube".to_owned()
+                } else {
+                    error.to_string()
+                }
+            })?
             .format;
         seekable.store(true, Relaxed);
         let track = format.default_track().ok_or("This stream has no audio track")?;
@@ -866,7 +955,8 @@ impl Track {
 }
 
 fn cached(urls: &Urls, video_id: &str) -> bool {
-    urls.lock()
+    urls.streams
+        .lock()
         .unwrap()
         .get(video_id)
         .is_some_and(|(at, _)| at.elapsed() < URL_LIFETIME)
@@ -876,7 +966,7 @@ fn resolve_if(yt: &ytm::Client, urls: &Urls, video_id: &str, current: &impl Fn()
     if !current() {
         return Ok(None);
     }
-    if let Some((at, stream)) = urls.lock().unwrap().get(video_id)
+    if let Some((at, stream)) = urls.streams.lock().unwrap().get(video_id)
         && at.elapsed() < URL_LIFETIME
     {
         return Ok(Some(stream.clone()));
@@ -887,7 +977,7 @@ fn resolve_if(yt: &ytm::Client, urls: &Urls, video_id: &str, current: &impl Fn()
     if !current() {
         return Ok(None);
     }
-    let mut urls = urls.lock().unwrap();
+    let mut urls = urls.streams.lock().unwrap();
     if !current() {
         return Ok(None);
     }
@@ -934,7 +1024,7 @@ impl Streams for YouTube {
     }
 
     fn forget(&self, video_id: &str) {
-        self.urls.lock().unwrap().remove(video_id);
+        self.urls.streams.lock().unwrap().remove(video_id);
     }
 }
 
@@ -2760,7 +2850,7 @@ mod tests {
         let yt = ytm::Client::new(String::new());
         let urls = Urls::default();
         assert!(resolve_if(&yt, &urls, "stale", &|| false).unwrap().is_none());
-        assert!(urls.lock().unwrap().is_empty());
+        assert!(urls.streams.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -2911,6 +3001,7 @@ mod tests {
 
     fn idle_fetch(bytes: &[u8], len: u64, state: Arc<StreamState>) -> Arc<Fetch> {
         Arc::new(Fetch {
+            failed_hosts: FailedHosts::default(),
             window: Mutex::new(Window {
                 start: 0,
                 bytes: bytes.iter().copied().collect(),
@@ -2931,6 +3022,92 @@ mod tests {
 
     fn served(bytes: &[u8], from: u64, to: u64) -> Result<io::Cursor<Vec<u8>>, Refusal> {
         Ok(io::Cursor::new(bytes[from as usize..=to as usize].to_vec()))
+    }
+
+    const PRIMARY: &str = "https://rr1---sn-local.googlevideo.com/videoplayback?mn=sn-local%2Csn-remote&fvip=5&sig=a%2Bb";
+    const ALTERNATE: &str = "https://rr5---sn-remote.googlevideo.com/videoplayback?mn=sn-local%2Csn-remote&fvip=5&sig=a%2Bb";
+
+    #[test]
+    fn switching_audio_hosts_only_changes_the_googlevideo_hostname() {
+        assert_eq!(alternate_audio_url(PRIMARY).unwrap().1, ALTERNATE);
+        for (part, invalid) in [
+            ("googlevideo.com", "googlevideo.com.example"),
+            ("%2Csn-remote", ""),
+            ("sn-remote", "sn-bad.example"),
+            ("sn-remote", "sn-bad%2Fpath"),
+            ("sn-local%2C", "%2C"),
+            ("fvip=5", "fvip=5@evil"),
+            ("fvip=5", "fvip="),
+            ("fvip=5", ""),
+        ] {
+            assert!(alternate_audio_url(&PRIMARY.replace(part, invalid)).is_none());
+        }
+    }
+
+    #[test]
+    fn a_dead_host_is_skipped_on_renewal_and_following_songs_until_it_recovers() {
+        let fetch = idle_fetch(b"", 4, StreamState::new(Arc::new(|| true)));
+        let fresh = format!("{PRIMARY}&fresh=1");
+        let mut asked = Vec::new();
+        let get = |url: &str, from, to| {
+            asked.push((url.to_owned(), from));
+            match asked.len() {
+                1 => Err(Refusal::Unreachable),
+                2 => served(b"song", from, 1),
+                3 => Err(Refusal::DeadLink),
+                _ => served(b"song", from, to),
+            }
+        };
+        assert!(fetch.download(PRIMARY.to_owned(), get, || Some(fresh.clone()), Renewals::new(NO_BACKOFF)));
+        assert_eq!(
+            asked,
+            [
+                (PRIMARY.to_owned(), 0),
+                (ALTERNATE.to_owned(), 0),
+                (ALTERNATE.to_owned(), 2),
+                (format!("{ALTERNATE}&fresh=1"), 2),
+            ]
+        );
+        let hosts = &fetch.failed_hosts;
+        assert_eq!(AudioRoute::new(PRIMARY.to_owned(), hosts).url(), ALTERNATE);
+        *hosts.lock().unwrap().values_mut().next().unwrap() = Instant::now() - HOST_RETRY_AFTER;
+        assert_eq!(AudioRoute::new(PRIMARY.to_owned(), hosts).url(), PRIMARY);
+    }
+
+    #[test]
+    fn a_silent_alternate_falls_back_to_the_primary_during_playback() {
+        let fetch = idle_fetch(b"so", 4, StreamState::new(Arc::new(|| true)));
+        fetch.state.playable.store(true, Relaxed);
+        fetch
+            .failed_hosts
+            .lock()
+            .unwrap()
+            .insert("rr1---sn-local.googlevideo.com".to_owned(), Instant::now());
+        let mut asked = Vec::new();
+        let get = |url: &str, from, to| {
+            asked.push((url.to_owned(), from));
+            if url == ALTERNATE {
+                Ok(io::Cursor::new(Vec::new()))
+            } else {
+                served(b"song", from, to)
+            }
+        };
+        assert!(fetch.download(PRIMARY.to_owned(), get, || panic!(), Renewals::new(NO_BACKOFF)));
+        assert_eq!(asked, [(ALTERNATE.to_owned(), 2), (PRIMARY.to_owned(), 2)]);
+        assert!(fetch.failed_hosts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn two_unreachable_hosts_cannot_retry_forever() {
+        let fetch = idle_fetch(b"", 4, StreamState::new(Arc::new(|| true)));
+        let mut requests = 0;
+        let get = |_: &str, _, _| {
+            requests += 1;
+            assert!(requests <= 8);
+            Err::<io::Empty, _>(Refusal::Unreachable)
+        };
+        assert!(!fetch.download(PRIMARY.to_owned(), get, || Some(PRIMARY.to_owned()), Renewals::new(NO_BACKOFF)));
+        assert_eq!((requests, fetch.state.renewed.load(Relaxed)), (8, 3));
     }
 
     #[test]
@@ -2956,7 +3133,7 @@ mod tests {
         });
         let fetch = idle_fetch(b"", 8, StreamState::new(Arc::new(|| true)));
         let get = |path: &str, _, _| {
-            Fetch::opening_agent(Duration::from_millis(125))
+            Fetch::audio_agent(Duration::from_millis(125))
                 .get(&format!("{url}/{path}"))
                 .call()
                 .map(|response| response.into_reader())
@@ -3396,7 +3573,7 @@ mod tests {
             visitor: String::new(),
             fallback: None,
         };
-        urls.lock().unwrap().insert("a".to_owned(), (Instant::now(), stream));
+        urls.streams.lock().unwrap().insert("a".to_owned(), (Instant::now(), stream));
         assert!(cached(&urls, "a"));
     }
 }
