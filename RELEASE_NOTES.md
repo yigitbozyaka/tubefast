@@ -1,3 +1,5 @@
+- A new look: Home opens on one big cover, titles are bolder, and records slide out of their sleeves as they play
+- A calmer sidebar and a richer player bar, with a clear mark on the control you reach by keyboard
 - Songs no longer stop after about a minute when YouTube drops the stream
 - Gapless playback: albums and mixes run straight into the next song
 - Even volume keeps loud songs in line, with a switch in Settings
@@ -5,3 +7,5 @@
 - Every page glows in the colour of the cover, and lyrics are larger
 - Covers and the home page show at once from the second start
 - No processor use while nothing plays
+- Paste a YouTube or YouTube Music link into search and press Enter to open that song, album, playlist or artist
+- On a Mac, Tubefast now needs about a third less memory
