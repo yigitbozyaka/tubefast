@@ -497,7 +497,7 @@ impl AudioRoute {
         let alternate = alternate_audio_url(&primary);
         let use_alternate = alternate.as_ref().is_some_and(|(host, _)| {
             let mut failed = failed_hosts.lock().unwrap();
-            failed.retain(|_, at| at.elapsed() < HOST_RETRY_AFTER);
+            failed.retain(|_, retry_at| Instant::now() < *retry_at);
             failed.contains_key(host)
         });
         Self {
@@ -520,7 +520,7 @@ impl AudioRoute {
         if self.use_alternate {
             failed.remove(host);
         } else {
-            failed.insert(host.clone(), Instant::now());
+            failed.insert(host.clone(), Instant::now() + HOST_RETRY_AFTER);
         }
         self.use_alternate = !self.use_alternate;
         true
@@ -3070,7 +3070,7 @@ mod tests {
         );
         let hosts = &fetch.failed_hosts;
         assert_eq!(AudioRoute::new(PRIMARY.to_owned(), hosts).url(), ALTERNATE);
-        *hosts.lock().unwrap().values_mut().next().unwrap() = Instant::now() - HOST_RETRY_AFTER;
+        *hosts.lock().unwrap().values_mut().next().unwrap() = Instant::now();
         assert_eq!(AudioRoute::new(PRIMARY.to_owned(), hosts).url(), PRIMARY);
     }
 
@@ -3082,7 +3082,7 @@ mod tests {
             .failed_hosts
             .lock()
             .unwrap()
-            .insert("rr1---sn-local.googlevideo.com".to_owned(), Instant::now());
+            .insert("rr1---sn-local.googlevideo.com".to_owned(), Instant::now() + HOST_RETRY_AFTER);
         let mut asked = Vec::new();
         let get = |url: &str, from, to| {
             asked.push((url.to_owned(), from));
